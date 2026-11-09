@@ -204,9 +204,10 @@ Sobres, bornées, jamais infinies. Toutes neutralisées par `prefers-reduced-mot
 Mentions obligatoires à conserver telles quelles :
 
 - « Une analyse est une indication, pas une garantie de sélection. » (section Documents)
-- Le § « Site internet » de la politique de confidentialité affirme que le site ne fait
-  aucune requête vers un service tiers. **Ajouter une ressource externe rend ce texte
-  faux** — mettre le texte à jour, ou renoncer à la ressource.
+- Le § « Site internet » de la politique de confidentialité affirme que l'affichage du site
+  n'entraîne aucune requête vers un service tiers, et décrit le seul appel externe : le
+  signal de comptage au premier téléchargement. **Ajouter une ressource externe rend ce
+  texte faux** — mettre le texte à jour, ou renoncer à la ressource.
 
 ---
 

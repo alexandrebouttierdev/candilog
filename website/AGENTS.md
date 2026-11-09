@@ -41,7 +41,9 @@ dans les deux thèmes. Les aperçus ne montrent que ce que l'application fait
 - Export statique (`output: "export"`) : aucune route serveur, aucun handler d'API.
 - **Aucune requête vers un service tiers au chargement** : polices, icônes et logos sont
   auto-hébergés. Cette propriété est affirmée dans la politique de confidentialité ;
-  ajouter une ressource externe oblige à mettre ce texte à jour.
+  ajouter une ressource externe oblige à mettre ce texte à jour. Seule exception, hors
+  chargement : le signal de comptage au premier clic sur un téléchargement
+  (`lib/compteurTelechargements.ts`).
 - Les liens de téléchargement (`lib/data/plateformes.ts`) pointent sur les assets
   `-latest` des GitHub Releases — voir `../docs/RELEASES.md`.
 

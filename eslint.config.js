@@ -16,6 +16,8 @@ export default tseslint.config(
       // `website/` est un projet Next.js autonome, avec son propre `eslint.config.mjs` et
       // son propre `tsconfig.json` : le linter de l'application n'a pas ses types.
       "website/**",
+      // Worker Cloudflare autonome, hors du projet TypeScript de l'application.
+      "workers/**",
       "vendor/**",
       "docs/**",
       ".npm-cache/**",

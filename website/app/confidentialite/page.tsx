@@ -158,9 +158,17 @@ export default function Page() {
           <P>
             Les polices et les icônes utilisées par le site sont chargées depuis le site
             lui-même&nbsp;: leur affichage n&apos;entraîne pas de requête vers un service tiers.
-            Aucun outil de mesure d&apos;audience ni formulaire de collecte n&apos;est utilisé sur
-            le site. Les liens vers des services externes, comme le dépôt du code source ou le
-            texte de la licence, ne sont suivis que si vous les activez.
+            La consultation des pages ne fait l&apos;objet d&apos;aucune mesure d&apos;audience et
+            le site ne comporte aucun formulaire de collecte. Les liens vers des services externes,
+            comme le dépôt du code source ou le texte de la licence, ne sont suivis que si vous les
+            activez.
+          </P>
+          <P>
+            Pour connaître le nombre de téléchargements, le site compte un téléchargement par
+            navigateur. Lors de votre premier clic sur un lien de téléchargement, il envoie à un
+            service de comptage, exécuté chez Cloudflare, Inc., le nom de la plateforme choisie
+            (par exemple «&nbsp;macOS&nbsp;»). Ce service ajoute 1 au total de cette
+            plateforme&nbsp;: seul ce total est conservé, sans adresse IP ni identifiant.
           </P>
           <P>
             Le site est hébergé par GitHub Pages (GitHub, Inc.). À ce titre, l&apos;infrastructure de
@@ -178,6 +186,12 @@ export default function Page() {
             Lorsque des éléments techniques strictement nécessaires au fonctionnement du site sont
             utilisés, ils sont limités à leur finalité technique.
           </P>
+          <P>
+            Pour ne pas compter deux fois le même navigateur, le site enregistre dans le stockage
+            local de celui-ci une simple indication que le téléchargement a déjà été compté. Elle
+            ne contient aucun identifiant, n&apos;est transmise à personne et disparaît lorsque vous
+            effacez les données du site dans votre navigateur.
+          </P>
         </LegalSection>
 
         <LegalSection id="technique" titre="Données techniques de l'hébergement">
@@ -191,6 +205,12 @@ export default function Page() {
             Ces traitements techniques relèvent de l&apos;hébergeur du site, GitHub, Inc. Les
             modalités et durées de conservation applicables sont celles définies par ce prestataire
             dans sa politique de confidentialité.
+          </P>
+          <P>
+            Le signal de comptage envoyé lors d&apos;un premier téléchargement transite par
+            l&apos;infrastructure de Cloudflare, Inc., qui reçoit à cette occasion les mêmes
+            informations techniques, dans les conditions prévues par sa propre politique de
+            confidentialité. Le service de comptage ne les enregistre pas.
           </P>
         </LegalSection>
 

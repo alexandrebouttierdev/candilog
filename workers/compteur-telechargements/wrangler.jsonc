@@ -1,0 +1,14 @@
+{
+  "name": "candilog-compteur",
+  "main": "src/index.mjs",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": true,
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "candilog-compteur",
+      // Remplacer par l'identifiant affiché par `wrangler d1 create` (voir README.md).
+      "database_id": "A_REMPLACER"
+    }
+  ]
+}

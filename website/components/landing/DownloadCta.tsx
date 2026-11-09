@@ -1,5 +1,6 @@
 import { BrandIcon } from "@/components/ui/BrandIcon";
 import { BrandMark } from "@/components/ui/BrandMark";
+import { LienTelechargement } from "@/components/ui/LienTelechargement";
 import { LineIcon } from "@/components/ui/LineIcon";
 import { Reveal } from "@/components/ui/Reveal";
 import { GITHUB_REPO } from "@/lib/data/liens";
@@ -45,8 +46,8 @@ export function DownloadCta() {
         >
           {PLATEFORMES.map((p, i) => (
             <li key={p.href} className={i > 0 ? "border-t border-bd-soft" : undefined}>
-              <a
-                href={p.href}
+              <LienTelechargement
+                plateforme={p}
                 className="flex min-h-[64px] items-center gap-[14px] px-5 py-3 text-tx transition-colors duration-[120ms] hover:bg-hover hover:text-tx"
               >
                 <span className="grid size-[18px] flex-none place-items-center text-tx-3">
@@ -60,7 +61,7 @@ export function DownloadCta() {
                 <span className="text-ac-tx">
                   <LineIcon name="export-csv" size={14} strokeWidth={1.5} />
                 </span>
-              </a>
+              </LienTelechargement>
             </li>
           ))}
         </ul>

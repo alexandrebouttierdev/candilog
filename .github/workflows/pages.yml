@@ -44,6 +44,8 @@ jobs:
 
       - name: Construire le site
         working-directory: website
+        env:
+          NEXT_PUBLIC_COMPTEUR_URL: ${{ vars.COMPTEUR_URL }}
         run: npm run build
 
       - name: Publier l’artefact Pages

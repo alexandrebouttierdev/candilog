@@ -114,3 +114,10 @@ Les liens de `lib/data/plateformes.ts` pointent sur
 `…/releases/latest/download/candilog-<plateforme>-latest.<ext>` (Windows `.exe`,
 macOS `.dmg`, Ubuntu `.deb`, Fedora `.rpm`, Arch Linux `.pkg.tar.zst`). GitHub sert toujours l'asset du même nom
 sur la dernière release publiée.
+
+Au premier clic d'un navigateur sur l'un de ces liens, `lib/compteurTelechargements.ts`
+envoie un signal au compteur de téléchargements uniques, sans retarder le lien. C'est le seul
+appel à un service tiers fait par le site, et il n'a jamais lieu au chargement. L'adresse du
+compteur vient de `NEXT_PUBLIC_COMPTEUR_URL`, renseignée au build par la variable de dépôt
+`COMPTEUR_URL` ; sans elle, rien n'est envoyé. Déploiement et lecture des totaux :
+[`../workers/compteur-telechargements/README.md`](../workers/compteur-telechargements/README.md).
