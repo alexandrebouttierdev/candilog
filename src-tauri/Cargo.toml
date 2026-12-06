@@ -87,7 +87,7 @@ printpdf = { version = "0.12.5", default-features = false, features = ["png"] }
 # les tests PDF l'utilisaient déjà), donc le déclarer ici ne tire aucune crate
 # supplémentaire. `default-features = false` : les fonctions de polices activées par défaut
 # tirent `ttf-parser`, non maintenu, sans servir ici.
-lopdf = { version = "0.44", default-features = false }
+lopdf = { version = "0.47", default-features = false }
 # Décodage de la photo de profil. Déjà présent dans l'arbre de dépendances — `printpdf`
 # l'utilise —, le déclarer n'ajoute donc aucune crate. Les formats sont restreints à ceux
 # que Candilog accepte : rien ne justifie de lier les décodeurs TIFF, DDS ou HDR.
