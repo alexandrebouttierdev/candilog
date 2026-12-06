@@ -4,7 +4,7 @@ Le format suit [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), et le v
 [SemVer](https://semver.org/lang/fr/). Chaque version publiée correspond à un tag
 `v<version>` et à une [release GitHub](https://github.com/alexandrebouttierdev/candilog/releases).
 
-## [Non publié]
+## [0.1.6] — 2026-12-06
 
 ### Ajouté
 
@@ -29,6 +29,23 @@ Le format suit [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), et le v
   réservées et les adresses IPv6 qui transportent une IPv4 (NAT64, 6to4).
 - Dépendances : `tokio` 1.54.1 (`RUSTSEC-2026-0386`), `zod` 4.6.7, Vite et Vitest à jour ;
   crates retirées du registre remplacées.
+- La clé API d'un fournisseur IA n'est plus remise qu'à l'adresse à laquelle elle a été
+  confiée : une adresse modifiée hors de l'écran (sauvegarde restaurée, synchronisation) ne
+  la reçoit pas, et changer l'adresse demande de saisir la clé à nouveau. Restaurer une
+  sauvegarde réinitialise aussi les accords d'envoi à un fournisseur distant.
+- Mise à jour intégrée : le fichier d'empreintes est signé par la clé de publication de
+  Candilog, et l'installateur n'est ouvert que si cette signature est valide. Les
+  téléchargements ne suivent plus que des redirections vers les serveurs de GitHub.
+- Une sauvegarde qui contient des déclencheurs ou des vues étrangers au schéma de Candilog
+  est refusée à la restauration.
+- La lecture d'un CV PDF arrête les outils Poppler au-delà d'un délai, au lieu d'attendre
+  indéfiniment un fichier piégé.
+- Connexion à Google Drive ou OneDrive : une réponse forgée envoyée par une page Web
+  n'interrompt plus la connexion en cours.
+- Dossier de synchronisation : un lien symbolique placé dans l'espace est refusé, pour
+  que Candilog n'écrive ni ne lise jamais ailleurs.
+- Dépendances : SQLite corrigé (`rusqlite` 0.43), `url`, `rustix`, `quinn-udp`, `cookie`,
+  `react-router` 7.18.7.
 
 ### Modifié
 
