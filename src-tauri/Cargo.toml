@@ -72,7 +72,7 @@ semver = "1"
 # Vérification de l'empreinte des installateurs de mise à jour. Déjà présent dans l'arbre de
 # dépendances (transitif) : le déclarer n'ajoute aucune crate, et réimplémenter SHA-256 à la
 # main serait exactement le genre de code qu'il ne faut pas écrire soi-même.
-sha2 = "0.10"
+sha2 = "0.11"
 # `ring` reste utilisé par OAuth (PKCE et aléa système).
 ring = "0.17"
 # Effacement des jetons OAuth en mémoire après usage. Déjà transitif.
