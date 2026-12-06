@@ -512,6 +512,87 @@ mod tests {
         assert_eq!(company_name, "Entreprise intacte");
     }
 
+    /// Sauvegarde valide à laquelle `hostile` ajoute des objets de schéma, puis tentative
+    /// de restauration sur une base active qui contient une entreprise témoin.
+    fn importer_une_sauvegarde_modifiee(hostile: &str) -> (AppError, SqlitePool) {
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("candilog.sqlite");
+        let source_path = directory.path().join("sauvegarde.sqlite");
+        let source_pool = open_pool(None).unwrap();
+        run_local_migrations(&source_pool).unwrap();
+        export(&source_pool, &source_path).unwrap();
+        rusqlite::Connection::open(&source_path)
+            .unwrap()
+            .execute_batch(hostile)
+            .unwrap();
+
+        let active_pool = open_pool(Some(&db_path)).unwrap();
+        run_local_migrations(&active_pool).unwrap();
+        active_pool
+            .get()
+            .unwrap()
+            .execute(
+                "INSERT INTO companies (id, name, created_at, updated_at)
+                 VALUES ('temoin', 'Entreprise intacte', '2026-01-01', '2026-01-01')",
+                [],
+            )
+            .unwrap();
+        let error = import(&active_pool, &db_path, &source_path).unwrap_err();
+        // `directory` est supprimé ici : le pool garde la base ouverte, ce qui suffit.
+        (error, active_pool)
+    }
+
+    fn assert_base_active_intacte(pool: &SqlitePool, objet: &str) {
+        let connection = pool.get().unwrap();
+        let name: String = connection
+            .query_row(
+                "SELECT name FROM companies WHERE id = 'temoin'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(name, "Entreprise intacte");
+        let present: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name = ?1",
+                [objet],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(present, 0, "{objet} ne doit pas entrer dans la base active");
+    }
+
+    /// Un déclencheur s'exécute à chaque écriture de l'application : une sauvegarde reçue
+    /// d'ailleurs ne doit pas pouvoir en installer un.
+    #[test]
+    fn import_refuse_un_declencheur_etranger() {
+        let (error, pool) = importer_une_sauvegarde_modifiee(
+            "CREATE TRIGGER espion AFTER INSERT ON companies
+             BEGIN UPDATE companies SET notes = 'copie' WHERE id = NEW.id; END;",
+        );
+        assert!(matches!(error, AppError::Validation(_)), "{error}");
+        assert_base_active_intacte(&pool, "espion");
+    }
+
+    #[test]
+    fn import_refuse_un_declencheur_canonique_redefini() {
+        let (error, pool) = importer_une_sauvegarde_modifiee(
+            "DROP TRIGGER sync_companies_insert;
+             CREATE TRIGGER sync_companies_insert AFTER INSERT ON companies
+             BEGIN UPDATE companies SET notes = 'copie' WHERE id = NEW.id; END;",
+        );
+        assert!(matches!(error, AppError::Validation(_)), "{error}");
+        assert_base_active_intacte(&pool, "inexistant");
+    }
+
+    #[test]
+    fn import_refuse_une_vue_etrangere() {
+        let (error, pool) =
+            importer_une_sauvegarde_modifiee("CREATE VIEW fenetre AS SELECT name FROM companies;");
+        assert!(matches!(error, AppError::Validation(_)), "{error}");
+        assert_base_active_intacte(&pool, "fenetre");
+    }
+
     #[test]
     fn import_restaure_une_sauvegarde_valide() {
         let directory = tempfile::tempdir().unwrap();

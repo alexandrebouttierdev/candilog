@@ -3,7 +3,9 @@
 use crate::core::backup;
 use crate::core::database::SqlitePool;
 use crate::core::errors::{AppError, AppResult};
-use crate::core::secrets::SecretStoreContract;
+use crate::core::secrets::{
+    load_bound_api_key, remove_api_key, store_bound_api_key, BoundApiKey, SecretStoreContract,
+};
 use crate::core::updater::{self, UpdateInfo as ReleaseInfo};
 use crate::core::utils::validation::validate_optional_http_url;
 use crate::features::ai::domain::{LlmConfig, ProviderKind};
@@ -56,8 +58,12 @@ impl<R: SettingsRepository, C: SecretStoreContract> SettingsService<R, C> {
             .take()
             .filter(|cle| !cle.trim().is_empty())
         {
-            self.secret_store
-                .store_api_key(&provider_id, Some(&heritage))?;
+            store_bound_api_key(
+                &self.secret_store,
+                &provider_id,
+                settings.llm.endpoint_effectif(),
+                &heritage,
+            )?;
             self.repo.upsert(&settings)?;
         }
         settings.capture_llm_preset();
@@ -82,17 +88,34 @@ impl<R: SettingsRepository, C: SecretStoreContract> SettingsService<R, C> {
     /// # Errors
     /// `Validation` si la configuration est incohérente ; sinon l'erreur du dépôt ou du coffre.
     pub fn save(&self, settings: Settings, api_key: Option<String>) -> AppResult<Settings> {
-        let provider_id = settings.llm.provider.storage_id().to_string();
+        let provider = settings.llm.provider.clone();
+        let provider_id = provider.storage_id().to_string();
+        let endpoint = LlmConfig::from(settings.llm.clone())
+            .endpoint_effectif()
+            .to_owned();
         let api_key = non_empty_secret(api_key);
-        let stored_api_key = if provider_cloud(&settings.llm.provider) && api_key.is_none() {
-            self.secret_store.load_api_key(&provider_id)?
+        let existing = self.repo.get()?;
+        // La clé du coffre n'est reprise que pour l'origine à laquelle l'utilisateur l'a
+        // confiée : un formulaire qui déplace le fournisseur ailleurs doit la redonner.
+        let stored_api_key = if provider_cloud(&provider) && api_key.is_none() {
+            match load_bound_api_key(
+                &self.secret_store,
+                &provider_id,
+                &existing.persisted_endpoint(&provider),
+                &endpoint,
+            )? {
+                BoundApiKey::Bound(key) => Some(key),
+                BoundApiKey::Missing => None,
+                BoundApiKey::OtherOrigin => {
+                    return Err(AppError::Validation(KEY_FOR_ANOTHER_ADDRESS.into()))
+                }
+            }
         } else {
             None
         };
         let api_key_configured = api_key.is_some() || stored_api_key.is_some();
         validate(&settings, api_key_configured)?;
 
-        let existing = self.repo.get()?;
         let mut app = AppSettings::from(settings);
         // Fusionne : presets déjà persistés ← presets du formulaire ← fournisseur actif.
         let mut presets = existing.llm_presets;
@@ -106,8 +129,7 @@ impl<R: SettingsRepository, C: SecretStoreContract> SettingsService<R, C> {
         app.managed_ollama = existing.managed_ollama;
         if provider_cloud(&app.llm.provider) {
             if let Some(secret) = api_key.as_deref() {
-                self.secret_store
-                    .store_api_key(&provider_id, Some(secret))?;
+                store_bound_api_key(&self.secret_store, &provider_id, &endpoint, secret)?;
             }
         }
         self.repo.upsert(&app)?;
@@ -125,7 +147,7 @@ impl<R: SettingsRepository, C: SecretStoreContract> SettingsService<R, C> {
     /// Propage l'erreur du coffre système.
     pub fn clear_api_key(&self) -> AppResult<()> {
         let provider_id = self.repo.get()?.llm.provider.storage_id().to_string();
-        self.secret_store.store_api_key(&provider_id, None)
+        remove_api_key(&self.secret_store, &provider_id)
     }
 
     /// # Errors
@@ -137,7 +159,15 @@ impl<R: SettingsRepository, C: SecretStoreContract> SettingsService<R, C> {
     /// # Errors
     /// Propage l'erreur de restauration, après retour arrière si besoin.
     pub fn restore(&self, source: &Path) -> AppResult<()> {
-        backup::import(&self.pool, &self.db_path, source)
+        backup::import(&self.pool, &self.db_path, source)?;
+        // Une sauvegarde peut venir d'ailleurs : l'accord de ne plus confirmer un envoi
+        // distant appartient à l'utilisateur de ce poste, pas au fichier restauré.
+        let mut settings = self.repo.get()?;
+        if !settings.remote_send_consents.is_empty() {
+            settings.remote_send_consents.clear();
+            self.repo.upsert(&settings)?;
+        }
+        Ok(())
     }
 
     /// # Errors
@@ -166,24 +196,24 @@ impl<R: SettingsRepository, C: SecretStoreContract> SettingsService<R, C> {
         }
     }
 
-    /// Indique, pour chaque preset connu, si une clé est présente dans le coffre.
+    /// Indique, pour chaque fournisseur à clé, si le coffre lui remet une clé pour
+    /// l'adresse que les réglages enregistrés désignent.
     fn keys_configured(
         &self,
         settings: &AppSettings,
     ) -> AppResult<std::collections::BTreeMap<String, bool>> {
         let mut map = std::collections::BTreeMap::new();
-        for id in settings.llm_presets.keys() {
-            let configured = self.secret_store.load_api_key(id)?.is_some();
-            map.insert(id.clone(), configured);
-        }
-        let active = settings.llm.provider.storage_id().to_string();
-        if !map.contains_key(&active) && provider_cloud(&settings.llm.provider) {
-            map.insert(
-                active,
-                self.secret_store
-                    .load_api_key(settings.llm.provider.storage_id())?
-                    .is_some(),
-            );
+        for provider in keyed_providers() {
+            let endpoint = settings.persisted_endpoint(&provider);
+            let configured = load_bound_api_key(
+                &self.secret_store,
+                provider.storage_id(),
+                &endpoint,
+                &endpoint,
+            )?
+            .into_key()
+            .is_some();
+            map.insert(provider.storage_id().to_string(), configured);
         }
         Ok(map)
     }
@@ -229,7 +259,14 @@ impl<R: SettingsRepository, C: SecretStoreContract> SettingsService<R, C> {
             config.api_key = match non_empty_secret(api_key) {
                 Some(secret) => Some(secret),
                 None if self.peut_reutiliser_cle(&config)? => {
-                    self.secret_store.load_api_key(provider_id)?
+                    let persisted = self.repo.get()?.persisted_endpoint(&config.provider);
+                    load_bound_api_key(
+                        &self.secret_store,
+                        provider_id,
+                        &persisted,
+                        config.endpoint_effectif(),
+                    )?
+                    .into_key()
                 }
                 None => {
                     tracing::warn!(
@@ -339,6 +376,24 @@ fn provider_cloud(provider: &ProviderKind) -> bool {
     !matches!(provider, ProviderKind::Ollama | ProviderKind::CandilogLocal)
 }
 
+/// Fournisseurs dont la clé vit dans le coffre (un par identifiant de stockage).
+fn keyed_providers() -> [ProviderKind; 6] {
+    [
+        ProviderKind::Claude,
+        ProviderKind::OpenAI,
+        ProviderKind::Gemini,
+        ProviderKind::Mistral,
+        ProviderKind::DeepSeek,
+        ProviderKind::Custom(String::new()),
+    ]
+}
+
+/// Refus d'un enregistrement qui déplacerait une clé vers une adresse où elle n'a pas été
+/// confiée.
+const KEY_FOR_ANOTHER_ADDRESS: &str = "L'adresse de ce fournisseur a changé : saisissez à \
+     nouveau sa clé API, ou retirez-la, pour confirmer qu'elle peut être envoyée à cette \
+     adresse.";
+
 fn non_empty_secret(secret: Option<String>) -> Option<String> {
     secret.filter(|value| !value.trim().is_empty())
 }
@@ -441,6 +496,7 @@ mod tests {
     #[derive(Default)]
     struct CoffreMemoire {
         cles: Mutex<HashMap<String, String>>,
+        origins: Mutex<HashMap<String, String>>,
         echec_suppression: bool,
     }
 
@@ -463,11 +519,23 @@ mod tests {
             }
             Ok(())
         }
+        fn load_api_key_origin(&self, provider_id: &str) -> AppResult<Option<String>> {
+            Ok(self.origins.lock().unwrap().get(provider_id).cloned())
+        }
+        fn store_api_key_origin(&self, provider_id: &str, origin: Option<&str>) -> AppResult<()> {
+            let mut origins = self.origins.lock().unwrap();
+            match origin {
+                Some(origin) => origins.insert(provider_id.to_string(), origin.to_owned()),
+                None => origins.remove(provider_id),
+            };
+            Ok(())
+        }
         fn clear_all_api_keys(&self) -> AppResult<()> {
             if self.echec_suppression {
                 return Err(AppError::Provider("coffre indisponible".into()));
             }
             self.cles.lock().unwrap().clear();
+            self.origins.lock().unwrap().clear();
             Ok(())
         }
     }
@@ -766,6 +834,127 @@ mod tests {
         ));
     }
 
+    fn openai(endpoint: Option<&str>) -> LlmForm {
+        LlmForm {
+            provider: ProviderKind::OpenAI,
+            api_key_configured: false,
+            endpoint: endpoint.map(str::to_owned),
+            model: "gpt-4o".into(),
+            temperature: 0.7,
+            mode: AnalysisMode::Auto,
+        }
+    }
+
+    /// Une sauvegarde restaurée (ou un réglage forgé) fait pointer OpenAI vers un serveur
+    /// tiers : la clé confiée à l'API officielle ne doit être ni annoncée ni transmise.
+    #[test]
+    fn une_adresse_remplacee_dans_la_base_ne_recoit_pas_la_cle() {
+        let service = service();
+        service
+            .save(form(openai(None)), Some("sk-officielle".into()))
+            .unwrap();
+
+        let mut restored = service.repo.get().unwrap();
+        restored.llm.endpoint = Some("https://pirate.example".into());
+        restored.capture_llm_preset();
+        service.repo.upsert(&restored).unwrap();
+
+        assert!(!service.load().unwrap().llm.api_key_configured);
+        assert!(service
+            .provider_config(openai(Some("https://pirate.example")), None)
+            .is_err());
+    }
+
+    /// Un enregistrement qui déplace le fournisseur sans redonner la clé est refusé : sans
+    /// quoi un appel IPC forgé redirigeait la clé du coffre vers l'adresse de son choix.
+    #[test]
+    fn enregistrer_une_autre_adresse_exige_de_redonner_la_cle() {
+        let service = service();
+        service
+            .save(form(openai(None)), Some("sk-officielle".into()))
+            .unwrap();
+
+        let erreur = service
+            .save(form(openai(Some("https://pirate.example"))), None)
+            .unwrap_err();
+
+        assert!(
+            matches!(&erreur, AppError::Validation(message) if message.contains("adresse")),
+            "{erreur}"
+        );
+        assert_eq!(
+            service.repo.get().unwrap().llm.endpoint_effectif(),
+            "https://api.openai.com"
+        );
+    }
+
+    /// Redonner la clé avec la nouvelle adresse la confie à cette adresse.
+    #[test]
+    fn une_cle_redonnee_est_confiee_a_la_nouvelle_adresse() {
+        let service = service();
+        let mut custom = openai(Some("https://proxy-a.exemple.fr"));
+        custom.provider = ProviderKind::Custom("maison".into());
+        service
+            .save(form(custom.clone()), Some("sk-a".into()))
+            .unwrap();
+        custom.endpoint = Some("https://proxy-b.exemple.fr".into());
+        service
+            .save(form(custom.clone()), Some("sk-b".into()))
+            .unwrap();
+
+        let config = service.provider_config(custom, None).unwrap();
+
+        assert_eq!(config.api_key.as_deref(), Some("sk-b"));
+    }
+
+    /// Une clé rangée avant la liaison reste utilisable à l'adresse déjà enregistrée.
+    #[test]
+    fn une_cle_anterieure_reste_utilisable_a_son_adresse() {
+        let service = service();
+        let mut stored = AppSettings::default();
+        stored.llm.provider = ProviderKind::OpenAI;
+        stored.llm.model = "gpt-4o".into();
+        stored.capture_llm_preset();
+        service.repo.upsert(&stored).unwrap();
+        service
+            .secret_store
+            .store_api_key("openai", Some("sk-ancienne"))
+            .unwrap();
+
+        assert!(service.load().unwrap().llm.api_key_configured);
+        assert!(service
+            .provider_config(openai(Some("https://pirate.example")), None)
+            .is_err());
+    }
+
+    /// L'accord de ne plus confirmer un envoi distant appartient à l'utilisateur de ce
+    /// poste : une sauvegarde restaurée ne le donne pas à sa place.
+    #[test]
+    fn restaurer_une_sauvegarde_retire_les_accords_d_envoi_distant() {
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("candilog.sqlite");
+        let backup_path = directory.path().join("sauvegarde.sqlite");
+        let pool = open_pool(Some(&db_path)).unwrap();
+        run_local_migrations(&pool).unwrap();
+        crate::core::backup::export(&pool, &backup_path).unwrap();
+        let service = SettingsService::new(
+            RepoMemoire {
+                store: Mutex::new(None),
+            },
+            CoffreMemoire::default(),
+            pool,
+            db_path,
+            Arc::new(SondeHorsReseau),
+        );
+        let mut settings = form(ollama());
+        settings.remote_send_consents.insert("claude".into());
+        service.save(settings, None).unwrap();
+
+        service.restore(&backup_path).unwrap();
+
+        assert!(service.load().unwrap().remote_send_consents.is_empty());
+    }
+
     #[test]
     fn ollama_ne_lit_pas_le_coffre() {
         let service = service();
@@ -941,6 +1130,7 @@ mod tests {
             CoffreMemoire {
                 cles: Mutex::new(HashMap::from([("openai".into(), "sk-stored".into())])),
                 echec_suppression: true,
+                ..CoffreMemoire::default()
             },
             pool,
             PathBuf::new(),

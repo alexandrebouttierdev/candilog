@@ -87,6 +87,20 @@ jobs:
 
     runs-on: ${{ matrix.platform }}
     steps:
+      # L'application n'ouvre un installateur téléchargé que si `SHA256SUMS` porte la
+      # signature de la clé de publication, dont la clé publique est compilée dans le
+      # binaire (docs/RELEASES.md, « Signature des empreintes »). Construite sans elle,
+      # une version refuserait toutes ses mises à jour : mieux vaut ne pas la publier.
+      - name: Vérifier la clé de vérification des mises à jour
+        shell: bash
+        env:
+          CANDILOG_UPDATE_PUBLIC_KEY: ${{ vars.CANDILOG_UPDATE_PUBLIC_KEY }}
+        run: |
+          if [ -z "$CANDILOG_UPDATE_PUBLIC_KEY" ]; then
+            echo "::error::Variable CANDILOG_UPDATE_PUBLIC_KEY absente : voir docs/RELEASES.md, « Signature des empreintes »." >&2
+            exit 1
+          fi
+
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -176,6 +190,43 @@ jobs:
             } >> "$GITHUB_ENV"
           fi
 
+      # Signature Authenticode Windows, seule reconnue par SmartScreen. Comme pour Apple,
+      # c'est le CLI Tauri qui signe — l'exécutable, puis l'installateur NSIS — en appelant
+      # `bundle.windows.signCommand`, posé ici par `--config` pour ne pas l'imposer aux
+      # builds locaux. La commande du fournisseur de certificat est une variable du dépôt
+      # (`WINDOWS_SIGN_COMMAND`), ses secrets `WINDOWS_SIGN_SECRET_1` à `_3`, et l'outil
+      # s'installe par `WINDOWS_SIGN_SETUP` : changer de fournisseur ne touche pas au
+      # workflow (docs/RELEASES.md, « Signature de code »). Sans variable, le build reste
+      # non signé, avec un avertissement.
+      - name: Préparer la signature Windows
+        id: windows_sign
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        env:
+          WINDOWS_SIGN_COMMAND: ${{ vars.WINDOWS_SIGN_COMMAND }}
+          WINDOWS_SIGN_SETUP: ${{ vars.WINDOWS_SIGN_SETUP }}
+          WINDOWS_SIGN_SECRET_1: ${{ secrets.WINDOWS_SIGN_SECRET_1 }}
+          WINDOWS_SIGN_SECRET_2: ${{ secrets.WINDOWS_SIGN_SECRET_2 }}
+          WINDOWS_SIGN_SECRET_3: ${{ secrets.WINDOWS_SIGN_SECRET_3 }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_COMMAND)) {
+            Write-Output "::warning::Signature Windows non configurée : l'installateur sera publié non signé et SmartScreen l'avertira (docs/RELEASES.md)."
+            exit 0
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_SETUP)) {
+            $global:LASTEXITCODE = 0
+            Invoke-Expression $env:WINDOWS_SIGN_SETUP
+            if ($LASTEXITCODE -ne 0) { throw "Installation de l'outil de signature en échec ($LASTEXITCODE)." }
+          }
+          $script = Join-Path $env:GITHUB_WORKSPACE 'packaging/windows/sign.ps1'
+          $config = @{ bundle = @{ windows = @{ signCommand = @{
+            cmd = 'pwsh'
+            args = @('-NoProfile', '-NonInteractive', '-File', $script, '%1')
+          } } } }
+          $path = Join-Path $env:RUNNER_TEMP 'tauri.windows-sign.json'
+          $config | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $path -Encoding utf8
+          "args=--config $path" >> $env:GITHUB_OUTPUT
+
       - name: Construire Candilog
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1
         env:
@@ -184,8 +235,15 @@ jobs:
           CANDILOG_GOOGLE_CLIENT_ID: ${{ vars.CANDILOG_GOOGLE_CLIENT_ID }}
           CANDILOG_GOOGLE_CLIENT_SECRET: ${{ secrets.CANDILOG_GOOGLE_CLIENT_SECRET }}
           CANDILOG_MICROSOFT_CLIENT_ID: ${{ vars.CANDILOG_MICROSOFT_CLIENT_ID }}
+          # Clé publique Ed25519 qui authentifie `SHA256SUMS` (src-tauri/src/core/updater.rs).
+          CANDILOG_UPDATE_PUBLIC_KEY: ${{ vars.CANDILOG_UPDATE_PUBLIC_KEY }}
+          # Lus par packaging/windows/sign.ps1, et seulement sur le runner Windows.
+          WINDOWS_SIGN_COMMAND: ${{ matrix.platform == 'windows-latest' && vars.WINDOWS_SIGN_COMMAND || '' }}
+          WINDOWS_SIGN_SECRET_1: ${{ matrix.platform == 'windows-latest' && secrets.WINDOWS_SIGN_SECRET_1 || '' }}
+          WINDOWS_SIGN_SECRET_2: ${{ matrix.platform == 'windows-latest' && secrets.WINDOWS_SIGN_SECRET_2 || '' }}
+          WINDOWS_SIGN_SECRET_3: ${{ matrix.platform == 'windows-latest' && secrets.WINDOWS_SIGN_SECRET_3 || '' }}
         with:
-          args: ${{ matrix.args }}
+          args: ${{ matrix.args }} ${{ steps.windows_sign.outputs.args }}
           uploadUpdaterJson: false
           uploadUpdaterSignatures: false
 
@@ -231,6 +289,23 @@ jobs:
               exit 1
               ;;
           esac
+
+      # Contrôle final, sur les fichiers qui seront publiés : une signature configurée mais
+      # absente ou invalide arrête la release au lieu de la laisser partir non signée.
+      - name: Vérifier la signature Windows
+        if: matrix.platform == 'windows-latest' && vars.WINDOWS_SIGN_COMMAND != ''
+        shell: pwsh
+        run: |
+          $installers = Get-ChildItem -LiteralPath release-assets -Filter *.exe
+          if ($installers.Count -eq 0) { throw 'Aucun installateur Windows à vérifier.' }
+          foreach ($installer in $installers) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $installer.FullName
+            if ($signature.Status -ne 'Valid' -or $null -eq $signature.TimeStamperCertificate) {
+              Write-Output "::error::$($installer.Name) : signature $($signature.Status), horodatage $([bool]$signature.TimeStamperCertificate)."
+              exit 1
+            }
+            Write-Output "$($installer.Name) signé par $($signature.SignerCertificate.Subject)"
+          }
 
       - name: Publier les artefacts de build
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -340,6 +415,36 @@ jobs:
           sha256sum -- * > SHA256SUMS
           cat SHA256SUMS
 
+      # `SHA256SUMS` est publié par la même release que les installateurs : seul, il
+      # atteste un transfert intact, pas l'origine. Sa signature Ed25519, par une clé
+      # privée qui ne vit que dans ce secret, est ce que l'application vérifie avant
+      # d'ouvrir un installateur — un jeton `contents: write` ou une session GitHub volés
+      # ne suffisent plus à faire installer un binaire substitué. La signature est
+      # contrôlée contre la clé publique compilée dans les binaires avant publication.
+      - name: Signer les empreintes
+        env:
+          CANDILOG_UPDATE_SIGNING_KEY: ${{ secrets.CANDILOG_UPDATE_SIGNING_KEY }}
+          CANDILOG_UPDATE_PUBLIC_KEY: ${{ vars.CANDILOG_UPDATE_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CANDILOG_UPDATE_SIGNING_KEY" ] || [ -z "$CANDILOG_UPDATE_PUBLIC_KEY" ]; then
+            echo "::error::Secret CANDILOG_UPDATE_SIGNING_KEY ou variable CANDILOG_UPDATE_PUBLIC_KEY absents : voir docs/RELEASES.md." >&2
+            exit 1
+          fi
+          key="$RUNNER_TEMP/update-signing.pem"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$CANDILOG_UPDATE_SIGNING_KEY" > "$key")
+          derived="$(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | base64)"
+          if [ "$derived" != "$CANDILOG_UPDATE_PUBLIC_KEY" ]; then
+            echo "::error::La clé de signature ne correspond pas à CANDILOG_UPDATE_PUBLIC_KEY." >&2
+            exit 1
+          fi
+          cd release-assets
+          openssl pkeyutl -sign -inkey "$key" -rawin -in SHA256SUMS -out SHA256SUMS.sig
+          openssl pkey -in "$key" -pubout -out "$RUNNER_TEMP/update-public.pem"
+          openssl pkeyutl -verify -pubin -inkey "$RUNNER_TEMP/update-public.pem" -rawin \
+            -in SHA256SUMS -sigfile SHA256SUMS.sig
+
       # Signature de provenance Sigstore. Elle ne remplace pas un certificat d'éditeur —
       # SmartScreen et Gatekeeper l'ignorent — mais elle est la seule preuve cryptographique
       # gratuite que ces fichiers précis sortent de ce dépôt, de ce commit et de ce
@@ -376,7 +481,7 @@ jobs:
 
           ### Vérifier votre téléchargement
 
-          Les empreintes SHA-256 de tous les fichiers sont publiées dans \`SHA256SUMS\`, et Candilog les vérifie avant d'ouvrir un installateur téléchargé depuis l'application. Pour contrôler vous-même un fichier téléchargé à la main, placez-le à côté de \`SHA256SUMS\` puis :
+          Les empreintes SHA-256 de tous les fichiers sont publiées dans \`SHA256SUMS\`, signé par la clé de publication de Candilog (\`SHA256SUMS.sig\`) : l'application vérifie cette signature, puis l'empreinte, avant d'ouvrir un installateur téléchargé depuis l'application. Pour contrôler vous-même un fichier téléchargé à la main, placez-le à côté de \`SHA256SUMS\` puis :
 
           \`\`\`
           sha256sum -c SHA256SUMS --ignore-missing

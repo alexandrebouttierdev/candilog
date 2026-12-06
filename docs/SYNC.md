@@ -232,7 +232,10 @@ reste intact et inaccessible depuis le nouveau protocole.
 Un dossier local, éventuellement synchronisé par Dropbox, iCloud Drive, Nextcloud ou un
 partage réseau. Candilog crée `candilog-sync/` dedans, vérifie écriture, relecture et
 suppression, écrit par fichier temporaire puis renommage, et refuse un dossier situé dans
-ses propres données.
+ses propres données. Le dossier peut être partagé avec d'autres personnes : un lien
+symbolique déposé dans `candilog-sync/` — ou l'espace lui-même remplacé par un lien — fait
+refuser l'accès, pour que Candilog n'écrive, ne lise ni ne supprime jamais ailleurs que
+sous l'espace. Les liens sont aussi ignorés à l'inventaire.
 
 Limites : Candilog ne contrôle pas l'outil tiers. Un fichier encore en transit est traité
 comme pas encore disponible (nouvel essai) ; un fichier tronqué échoue à la validation et
@@ -265,6 +268,12 @@ jeton de renouvellement est conservé dans le coffre système, le jeton d'accès
 un refus 401 provoque un seul renouvellement. Session révoquée → état « Reconnexion
 nécessaire ». La déconnexion révoque le jeton chez Google ; Microsoft n'offre pas de
 révocation à une application publique (l'utilisateur la retire depuis son compte).
+
+Toute page Web ouverte peut atteindre la boucle locale. Un retour dont `state` ne
+correspond pas reçoit une page de refus, mais l'attente **continue** : une page qui
+devinerait le port ne peut pas faire échouer la connexion en cours. Chaque connexion
+dispose de 5 secondes au total pour envoyer sa requête, si bien qu'un client qui l'égrène
+octet par octet ne retient pas la boucle.
 
 Les redirections HTTP ne suivent que du HTTPS, et l'en-tête d'autorisation n'est jamais
 transmis à un autre hôte. Les jetons ne sont jamais journalisés.
@@ -368,5 +377,5 @@ concurrentes, coupures, réponses perdues, redémarrage, trous,
 instantanés, remplacement, fusion, références et versions courantes), parcours du service
 avec le fournisseur dossier réel sur disque (création, adhésion, déconnexion, changement de
 fournisseur, dossier démonté, ancien espace bloqué), OAuth contre de faux serveurs (refus,
-`state` falsifié, révocation, renouvellement), adaptateurs Drive et Graph contre des émulations HTTP, migration d'une
+`state` falsifié ignoré, client trop lent, révocation, renouvellement), adaptateurs Drive et Graph contre des émulations HTTP, migration d'une
 base existante et instantané SQLite sous écritures concurrentes.
