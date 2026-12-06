@@ -105,9 +105,13 @@ pub fn validate_database_file(path: &Path) -> AppResult<()> {
 /// connexion, pas dans le fichier de base. Elle donne à SQLite exactement la normalisation
 /// que les dépôts appliquent au terme recherché — `lower()` n'agit que sur l'ASCII et
 /// laisserait « ÉCOLE » hors de portée d'une recherche « école ».
+///
+/// `trusted_schema` est désactivé : une base restaurée vient d'ailleurs, et ses vues,
+/// déclencheurs ou index ne doivent pouvoir appeler que des fonctions sans effet de bord.
 fn init_connection(conn: &mut rusqlite::Connection) -> rusqlite::Result<()> {
     conn.execute_batch("PRAGMA journal_mode = WAL;")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "trusted_schema", "OFF")?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     register_search_key(conn)
 }
@@ -190,10 +194,14 @@ pub fn run_local_migrations(pool: &SqlitePool) -> AppResult<()> {
 
 /// Vérifie qu'une base migrée expose l'intégralité du schéma Candilog courant.
 ///
-/// Les objets supplémentaires d'une ancienne version sont tolérés, mais chaque table et
-/// chaque index du schéma canonique doit exister avec la même définition. Cette validation
-/// empêche notamment une base qui annonce le bon `user_version` de contourner les migrations
-/// avec des tables homonymes mais incomplètes.
+/// Les tables et index supplémentaires d'une ancienne version sont tolérés, mais chaque objet
+/// du schéma canonique doit exister avec la même définition. Cette validation empêche
+/// notamment une base qui annonce le bon `user_version` de contourner les migrations avec des
+/// tables homonymes mais incomplètes.
+///
+/// Les déclencheurs et les vues, eux, doivent être **exactement** ceux du schéma canonique :
+/// ils exécutent du SQL à chaque lecture ou écriture de l'application, et une sauvegarde
+/// reçue d'ailleurs ne doit pas pouvoir en installer ni en redéfinir.
 ///
 /// # Errors
 /// Retourne une erreur de validation si la version, l'intégrité ou le schéma diffèrent.
@@ -226,19 +234,29 @@ pub fn validate_current_schema(pool: &SqlitePool) -> AppResult<()> {
     let actual_schema = schema_objects(&connection)?;
     drop(connection);
     let expected_schema = canonical_schema()?;
-    for (identity, expected_sql) in expected_schema {
-        let Some(actual_sql) = actual_schema.get(&identity) else {
+    for (identity, expected_sql) in &expected_schema {
+        let Some(actual_sql) = actual_schema.get(identity) else {
             return Err(AppError::Validation(format!(
                 "La sauvegarde ne contient pas l'objet de schéma Candilog {} {}.",
                 identity.0, identity.1
             )));
         };
-        if actual_sql != &expected_sql {
+        if actual_sql != expected_sql {
             return Err(AppError::Validation(format!(
                 "La définition de l'objet Candilog {} {} est invalide.",
                 identity.0, identity.1
             )));
         }
+    }
+    if let Some((object_type, name)) = actual_schema.keys().find(|identity| {
+        matches!(identity.0.as_str(), "trigger" | "view")
+            && !expected_schema.contains_key(*identity)
+    }) {
+        tracing::warn!(object_type, name, "objet de schéma étranger refusé");
+        return Err(AppError::Validation(format!(
+            "La sauvegarde contient un objet {object_type} « {name} » qui n'appartient pas au \
+             schéma Candilog : elle n'est pas restaurée."
+        )));
     }
     Ok(())
 }
@@ -258,7 +276,7 @@ fn schema_objects(
     let mut statement = connection.prepare(
         "SELECT type, name, sql
          FROM sqlite_master
-         WHERE type IN ('table', 'index')
+         WHERE type IN ('table', 'index', 'trigger', 'view')
            AND name NOT LIKE 'sqlite_%'
            AND sql IS NOT NULL
          ORDER BY type, name",

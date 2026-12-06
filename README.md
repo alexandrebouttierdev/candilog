@@ -170,6 +170,7 @@ gh attestation verify candilog-ubuntu-latest.deb --repo alexandrebouttierdev/can
 | Garantie | Ce qu'elle prouve | Ce qu'elle ne prouve pas |
 | --- | --- | --- |
 | `SHA256SUMS` | Le fichier est arrivé intact | Son origine |
+| `SHA256SUMS.sig` | Les empreintes ont été signées par la clé de publication de Candilog ; la mise à jour intégrée l'exige | Rien pour SmartScreen ni Gatekeeper |
 | Attestation de provenance | Construit par ce dépôt, ce commit, ce workflow | Rien pour SmartScreen ni Gatekeeper |
 | Signature de code | macOS : signée *Developer ID* et notariée par Apple | Windows : pas encore signé, avertissement SmartScreen |
 
@@ -179,7 +180,8 @@ gh attestation verify candilog-ubuntu-latest.deb --repo alexandrebouttierdev/can
 version publiée — une fois par jour au plus, et sans rien envoyer d'autre que cette question.
 S'il en existe une plus récente, un message vous le signale : rien n'est téléchargé ni
 installé. *Réglages → Mises à jour → Rechercher maintenant* vérifie à la demande, télécharge
-l'installateur, contrôle son empreinte SHA-256, puis vous laisse l'installer.
+l'installateur, contrôle la signature des empreintes puis l'empreinte SHA-256 du fichier, et
+vous laisse l'installer.
 
 ## Vos données
 

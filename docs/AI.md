@@ -20,6 +20,15 @@ mode) dans `llm_presets`, et sa clé API dans une entrée distincte du coffre sy
 n'écrase jamais les réglages des autres. La clé n'est jamais écrite dans SQLite ni dans
 les journaux.
 
+**Une clé n'est remise qu'à l'adresse à laquelle elle a été confiée.** À l'enregistrement,
+le coffre mémorise à côté de la clé l'origine de l'endpoint (`schéma://hôte:port`, entrée
+`llm-api-key-<fournisseur>-origin`). Chaque lecture compare cette origine à l'adresse
+effectivement appelée (`load_bound_api_key`, `core/secrets.rs`) : une adresse changée dans
+la base — par une sauvegarde restaurée, une synchronisation ou une modification hors de
+l'écran — ne reçoit pas la clé. Changer l'adresse depuis l'écran exige de saisir à nouveau
+la clé (ou de la retirer). Une clé antérieure à ce contrôle, sans origine, est liée à
+l'adresse enregistrée à sa première lecture.
+
 L'IA locale Candilog est le **fournisseur par défaut** sur une installation neuve. Elle
 délègue l'inférence à un runtime Ollama privé géré par l'application : binaire officiel
 téléchargé et vérifié (SHA-256), processus isolé sur `127.0.0.1` à partir du port 11435,
@@ -118,7 +127,8 @@ fournisseur distant pas encore accepté, `RemoteSendDialog` dit qui reçoit quoi
 combien de tâches ; « Annuler » n'envoie rien. « Ne plus demander pour … » (désactivé par
 défaut) ajoute l'identifiant du fournisseur à `settings.remote_send_consents`, revalidé en
 Rust (fournisseurs distants connus seulement) ; Réglages → Intelligence artificielle le
-remet à zéro. Les six tâches passent par cette garde, corrections comprises ; le benchmark,
+remet à zéro, et restaurer une sauvegarde le vide : un accord donné sur un autre ordinateur
+ne vaut pas pour celui-ci. Les six tâches passent par cette garde, corrections comprises ; le benchmark,
 qui n'envoie que le CV de référence, non. Des réglages illisibles laissent passer la garde :
 le backend lit les mêmes réglages pour choisir son fournisseur et échoue alors sans rien
 envoyer.
@@ -189,6 +199,12 @@ elle, Vision est indisponible — l'erreur le dit et renvoie au mode Texte — e
 retombe sur l'extracteur de flux, qui suit l'ordre du flux de contenu et non celui des
 colonnes. macOS et Windows n'embarquent pas ces binaires : le mode Texte y est le seul
 garanti.
+
+Chaque appel à Poppler est **borné** (`run_bounded`, `features/ai/infrastructure/pdf.rs`) :
+10 s pour `pdfinfo`, 30 s pour `pdftotext`, 60 s pour `pdftoppm`, et 16 Mio de sortie au
+plus. Passé le délai, l'outil est tué et attendu : un PDF piégé ne retient plus un fil du
+pool indéfiniment. `pdftoppm` arrêté renvoie un message qui propose le mode Texte ;
+`pdftotext` arrêté retombe sur l'extracteur de flux, comme s'il était absent.
 
 La capacité Vision est déterminée pour le **modèle réellement sélectionné** (métadonnées
 Ollama `/api/show` si disponibles — y compris via un endpoint Custom qui répond à

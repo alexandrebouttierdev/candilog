@@ -4,6 +4,7 @@ import { useEffect, useId, useRef, useSyncExternalStore } from "react";
 
 import { Button } from "@/components/ui/Button";
 import { BrandIcon } from "@/components/ui/BrandIcon";
+import { LienTelechargement } from "@/components/ui/LienTelechargement";
 import { LineIcon } from "@/components/ui/LineIcon";
 import { cn } from "@/lib/cn";
 import { PLATEFORMES, type Plateforme } from "@/lib/data/plateformes";
@@ -29,8 +30,8 @@ function LogoWindows() {
 
 function LignePlateforme({ plateforme, derniere }: { plateforme: Plateforme; derniere: boolean }) {
   return (
-    <a
-      href={plateforme.href}
+    <LienTelechargement
+      plateforme={plateforme}
       target="_blank"
       rel="noopener noreferrer"
       className={cn(
@@ -47,7 +48,7 @@ function LignePlateforme({ plateforme, derniere }: { plateforme: Plateforme; der
       )}
       <span className="text-[13px] font-medium">{plateforme.libelle}</span>
       <span className="ml-auto font-mono text-[10.5px] text-tx-4">{plateforme.extension}</span>
-    </a>
+    </LienTelechargement>
   );
 }
 

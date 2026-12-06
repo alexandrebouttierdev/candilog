@@ -158,6 +158,19 @@ impl AppSettings {
         self.llm_presets
             .insert(id, LlmProviderPreset::from_config(&self.llm));
     }
+
+    /// Adresse que ces réglages désignent pour `provider` : celle du fournisseur actif, sinon
+    /// celle de son preset, sinon l'adresse par défaut.
+    #[must_use]
+    pub fn persisted_endpoint(&self, provider: &ProviderKind) -> String {
+        if self.llm.provider.storage_id() == provider.storage_id() {
+            return self.llm.endpoint_effectif().to_owned();
+        }
+        match self.llm_presets.get(provider.storage_id()) {
+            Some(preset) => preset.endpoint_effectif(provider),
+            None => default_endpoint(provider).unwrap_or_default(),
+        }
+    }
 }
 
 /// Forme IPC destinée à React.

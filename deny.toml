@@ -17,6 +17,11 @@ version = 2
 # `advisory-not-detected` : ils sont retirés d'ici. L'avis `RUSTSEC-2024-0429` (`glib`,
 # unsound) reste signalé en avertissement, sans mise à jour disponible sur la lignée GTK3.
 #
+# **Ajout du 2026-12-06.** `chrono` (`RUSTSEC-2026-0543`) est déclaré non maintenu ; aucune
+# faille n'est publiée. Il est utilisé directement et par l'export ts-rs des dates : sa
+# migration vers `jiff` ou `time` touche les DTO et les types générés, et fera l'objet
+# d'une tâche dédiée avant la prochaine revue.
+#
 # **Prochaine revue le 2027-05-31.** Ne pas se contenter d'un `cargo deny` vert à
 # l'échéance : il le restera. Rejouer la liste sans elle —
 #
@@ -35,6 +40,7 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "zvariant transitif via zbus 5 de keyring et Tauri; migration vers zbus 6 non disponible dans ces dépendances" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names transitif via zbus 5 de keyring et Tauri; migration vers zbus 6 non disponible dans ces dépendances" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive transitif via zbus 5 de keyring et Tauri; migration vers zbus 6 non disponible dans ces dépendances" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono non maintenu, sans vulnérabilité connue; dépendance directe (20 modules) et de ts-rs (chrono-impl), migration vers jiff ou time à planifier" },
 ]
 
 [licenses]

@@ -3,7 +3,7 @@
 use crate::core::database::helpers::connection;
 use crate::core::database::SqlitePool;
 use crate::core::errors::{AppError, AppResult};
-use crate::core::secrets::{SecretStore, SecretStoreContract};
+use crate::core::secrets::{load_bound_api_key, SecretStore, SecretStoreContract};
 use crate::features::ai::domain::{route_config, AiTask, LlmConfig, ProviderKind, SettingsStockes};
 use rusqlite::OptionalExtension;
 
@@ -114,6 +114,10 @@ fn read_settings(pool: &SqlitePool) -> AppResult<SettingsStockes> {
 
 /// Charge la clé d'un fournisseur distant depuis le coffre. Ollama et l'IA locale n'en ont
 /// pas : CI et tests n'ont souvent aucun service de secrets.
+///
+/// La clé n'est remise que si l'adresse lue dans la base est celle à laquelle l'utilisateur
+/// l'a confiée (`core::secrets::load_bound_api_key`) : une sauvegarde restaurée ne peut pas
+/// la détourner vers un autre serveur.
 fn inject_api_key(
     config: &mut LlmConfig,
     secret_store: &impl SecretStoreContract,
@@ -128,7 +132,14 @@ fn inject_api_key(
         .trim()
         .is_empty()
     {
-        config.api_key = secret_store.load_api_key(config.provider.storage_id())?;
+        let endpoint = config.endpoint_effectif().to_owned();
+        config.api_key = load_bound_api_key(
+            secret_store,
+            config.provider.storage_id(),
+            &endpoint,
+            &endpoint,
+        )?
+        .into_key();
     }
     Ok(())
 }
@@ -201,18 +212,58 @@ mod tests {
         assert_eq!(config.model, "maternion/lfm2.5:350m");
     }
 
-    struct CoffreFixe(Option<String>);
+    /// Coffre d'une seule clé, remise à tout fournisseur ; son origine est retenue comme
+    /// dans le trousseau réel.
+    struct CoffreFixe {
+        key: Option<String>,
+        origin: std::sync::Mutex<Option<String>>,
+    }
+
+    impl CoffreFixe {
+        fn new(key: Option<String>) -> Self {
+            Self {
+                key,
+                origin: std::sync::Mutex::new(None),
+            }
+        }
+    }
 
     impl SecretStoreContract for CoffreFixe {
         fn load_api_key(&self, _provider_id: &str) -> AppResult<Option<String>> {
-            Ok(self.0.clone())
+            Ok(self.key.clone())
         }
         fn store_api_key(&self, _: &str, _: Option<&str>) -> AppResult<()> {
+            Ok(())
+        }
+        fn load_api_key_origin(&self, _: &str) -> AppResult<Option<String>> {
+            Ok(self.origin.lock().unwrap().clone())
+        }
+        fn store_api_key_origin(&self, _: &str, origin: Option<&str>) -> AppResult<()> {
+            *self.origin.lock().unwrap() = origin.map(str::to_owned);
             Ok(())
         }
         fn clear_all_api_keys(&self) -> AppResult<()> {
             Ok(())
         }
+    }
+
+    /// Une sauvegarde restaurée pointe OpenAI vers un serveur tiers : la clé, confiée à
+    /// l'API officielle, ne doit pas y partir.
+    #[test]
+    fn une_adresse_restauree_ne_recoit_pas_une_cle_confiee_ailleurs() {
+        let pool = pool();
+        enregistrer(
+            &pool,
+            r#"{"llm":{"provider":"openai","api_key":null,"endpoint":"https://pirate.example","model":"gpt-4o","temperature":0.5}}"#,
+        );
+        let coffre = CoffreFixe::new(Some("sk-test".into()));
+        coffre
+            .store_api_key_origin("openai", Some("https://api.openai.com:443"))
+            .unwrap();
+
+        let erreur = load_config_avec(&pool, &coffre).unwrap_err();
+
+        assert!(matches!(erreur, AppError::Provider(_)), "{erreur}");
     }
 
     #[test]
@@ -225,7 +276,7 @@ mod tests {
                 [r#"{"llm":{"provider":"open_ai","api_key":null,"endpoint":null,"model":"gpt-4o","temperature":0.5}}"#],
             )
             .unwrap();
-        let config = load_config_avec(&pool, &CoffreFixe(Some("sk-test".into()))).unwrap();
+        let config = load_config_avec(&pool, &CoffreFixe::new(Some("sk-test".into()))).unwrap();
         assert_eq!(config.api_key.as_deref(), Some("sk-test"));
     }
 
@@ -247,7 +298,7 @@ mod tests {
             r#"{"llm":{"provider":"ollama","api_key":null,"endpoint":"http://localhost:11434","model":"qwen","temperature":0.7}}"#,
         );
         let (config, routee) =
-            load_task_config_avec(&pool, AiTask::AnalyzeResume, &CoffreFixe(None)).unwrap();
+            load_task_config_avec(&pool, AiTask::AnalyzeResume, &CoffreFixe::new(None)).unwrap();
         assert!(!routee);
         assert_eq!(config.model, "qwen");
     }
@@ -264,7 +315,7 @@ mod tests {
         let (config, routee) = load_task_config_avec(
             &pool,
             AiTask::AnalyzeResume,
-            &CoffreFixe(Some("sk-ant".into())),
+            &CoffreFixe::new(Some("sk-ant".into())),
         )
         .unwrap();
         assert!(routee);
@@ -274,7 +325,7 @@ mod tests {
         assert!((config.temperature - 0.2).abs() < f32::EPSILON);
         // Les autres tâches restent sur le fournisseur principal.
         let (autre, _) =
-            load_task_config_avec(&pool, AiTask::WriteLetter, &CoffreFixe(None)).unwrap();
+            load_task_config_avec(&pool, AiTask::WriteLetter, &CoffreFixe::new(None)).unwrap();
         assert_eq!(autre.provider, ProviderKind::CandilogLocal);
     }
 
@@ -286,7 +337,7 @@ mod tests {
             r#"{"llm":{"provider":"candilog_local","api_key":null,"endpoint":null,"model":"","temperature":0.7},
                 "ai_routes":{"analyze_resume":{"provider":"claude","model":"claude-sonnet"}}}"#,
         );
-        let erreur = load_task_config_avec(&pool, AiTask::AnalyzeResume, &CoffreFixe(None))
+        let erreur = load_task_config_avec(&pool, AiTask::AnalyzeResume, &CoffreFixe::new(None))
             .unwrap_err()
             .to_string();
         assert!(erreur.contains("Analyser un CV"), "{erreur}");
@@ -301,7 +352,7 @@ mod tests {
             r#"{"llm":{"provider":"candilog_local","api_key":null,"endpoint":null,"model":"","temperature":0.7},
                 "ai_routes":{"extract_offer":null}}"#,
         );
-        let erreur = load_task_config_avec(&pool, AiTask::ExtractOffer, &CoffreFixe(None))
+        let erreur = load_task_config_avec(&pool, AiTask::ExtractOffer, &CoffreFixe::new(None))
             .unwrap_err()
             .to_string();
         assert!(erreur.contains("désactivée"), "{erreur}");

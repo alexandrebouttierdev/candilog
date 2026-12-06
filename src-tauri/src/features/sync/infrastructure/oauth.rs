@@ -21,6 +21,8 @@ use zeroize::Zeroizing;
 
 /// Délai laissé à l'utilisateur pour se connecter dans son navigateur.
 const AUTHORIZATION_TIMEOUT: Duration = Duration::from_secs(300);
+/// Temps laissé au navigateur pour envoyer sa requête de retour, une fois connecté.
+const CALLBACK_READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// Marge avant expiration à partir de laquelle le jeton d'accès est renouvelé.
 const REFRESH_MARGIN: Duration = Duration::from_secs(60);
 
@@ -222,7 +224,7 @@ pub async fn authorize(
     let code = tokio::select! {
         () = cancel.cancelled() => return Err(OAuthError::Cancelled),
         () = tokio::time::sleep(AUTHORIZATION_TIMEOUT) => return Err(OAuthError::TimedOut),
-        result = wait_for_code(&listener, &state) => result?,
+        result = wait_for_code(&listener, &state, CALLBACK_READ_TIMEOUT) => result?,
     };
 
     let mut form = vec![
@@ -241,27 +243,32 @@ pub async fn authorize(
     request_tokens(http, &client.token_url, &form).await
 }
 
+/// Attend le retour du navigateur sur la boucle locale.
+///
+/// Toute page Web ouverte peut atteindre `127.0.0.1` : un retour dont `state` ne correspond
+/// pas est donc refusé **sans** interrompre l'attente, sans quoi une page qui devine le port
+/// ferait échouer la connexion de l'utilisateur. Chaque connexion dispose de
+/// `read_timeout` au total pour envoyer sa requête : un client qui l'égrène octet par octet
+/// ne retient pas la boucle au-delà.
 async fn wait_for_code(
     listener: &tokio::net::TcpListener,
     state: &str,
+    read_timeout: Duration,
 ) -> Result<Zeroizing<String>, OAuthError> {
     loop {
         let (mut socket, _) = listener
             .accept()
             .await
             .map_err(|error| OAuthError::Provider(error.to_string()))?;
+        let deadline = tokio::time::Instant::now() + read_timeout;
         let mut buffer = vec![0_u8; 8192];
         let mut read = 0;
         while read < buffer.len() {
-            let count = match tokio::time::timeout(
-                Duration::from_secs(5),
-                socket.read(&mut buffer[read..]),
-            )
-            .await
-            {
-                Ok(Ok(count)) => count,
-                _ => break,
-            };
+            let count =
+                match tokio::time::timeout_at(deadline, socket.read(&mut buffer[read..])).await {
+                    Ok(Ok(count)) => count,
+                    _ => break,
+                };
             if count == 0 {
                 break;
             }
@@ -292,7 +299,14 @@ async fn wait_for_code(
         };
         let _ = socket.write_all(response.as_bytes()).await;
         let _ = socket.shutdown().await;
-        match outcome? {
+        let callback = match outcome {
+            Ok(callback) => callback,
+            Err(error) => {
+                tracing::warn!(%error, "retour OAuth refusé, attente du retour attendu");
+                continue;
+            }
+        };
+        match callback {
             Callback::Code(code) => return Ok(Zeroizing::new(code)),
             Callback::Error(error) if error == "access_denied" => return Err(OAuthError::Denied),
             Callback::Error(error) => {
@@ -673,13 +687,82 @@ mod tests {
         assert_eq!(result.err(), Some(OAuthError::Denied));
     }
 
+    /// Envoie une requête brute à la boucle locale et rend la réponse.
+    async fn send_raw(address: std::net::SocketAddr, request: String) -> String {
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        let _ = stream.read_to_string(&mut response).await;
+        response
+    }
+
+    /// Une page Web qui devine le port local ne doit pas pouvoir interrompre la connexion
+    /// en cours avec un retour forgé : il est refusé, et l'attente continue.
     #[tokio::test]
-    async fn un_retour_falsifie_est_refuse() {
-        let url = token_server(200, "{}").await;
-        let http = reqwest::Client::new();
-        let open = browser(|_| "code=vole&state=forge".to_owned());
-        let result = authorize(&client(url), &http, &open, &CancellationToken::new()).await;
-        assert_eq!(result.err(), Some(OAuthError::InvalidCallback));
+    async fn un_retour_falsifie_est_refuse_sans_interrompre_la_connexion() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move {
+            let forged = send_raw(
+                address,
+                "GET /?code=vole&state=forge HTTP/1.1\r\n\r\n".into(),
+            )
+            .await;
+            assert!(forged.contains("Réponse refusée"), "{forged}");
+            send_raw(
+                address,
+                "GET /?code=le-code&state=s1 HTTP/1.1\r\n\r\n".into(),
+            )
+            .await
+        });
+        let code = tokio::time::timeout(
+            Duration::from_secs(10),
+            wait_for_code(&listener, "s1", Duration::from_secs(5)),
+        )
+        .await
+        .expect("le vrai retour doit être accepté")
+        .unwrap();
+        assert_eq!(code.as_str(), "le-code");
+        assert!(client.await.unwrap().contains("Connexion réussie"));
+    }
+
+    /// Un client local qui envoie sa requête octet par octet ne retient la boucle que le
+    /// temps du délai de lecture, pas indéfiniment.
+    #[tokio::test]
+    async fn un_client_trop_lent_ne_bloque_pas_le_retour() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let slow = tokio::spawn(async move {
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            for _ in 0..200 {
+                if stream.write_all(b"G").await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let genuine = tokio::spawn(async move {
+            send_raw(
+                address,
+                "GET /?code=le-code&state=s1 HTTP/1.1\r\n\r\n".into(),
+            )
+            .await
+        });
+        let code = tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_code(&listener, "s1", Duration::from_millis(300)),
+        )
+        .await
+        .expect("le client lent ne doit pas retenir la boucle")
+        .unwrap();
+        assert_eq!(code.as_str(), "le-code");
+        assert!(genuine.await.unwrap().contains("Connexion réussie"));
+        slow.abort();
     }
 
     #[tokio::test]

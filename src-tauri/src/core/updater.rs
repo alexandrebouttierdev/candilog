@@ -32,8 +32,10 @@ pub fn url_installeur_autorisee(url: &str) -> bool {
     match parsed.host_str() {
         Some("github.com") => parsed.path().starts_with(&prefix),
         // Les hôtes d'assets servent les releases de **tous** les dépôts GitHub : les
-        // accepter sans condition revenait à n'en filtrer aucun. Le chemin redirigé porte
-        // toujours le dépôt d'origine.
+        // accepter sans condition revenait à n'en filtrer aucun. Une URL de départ doit
+        // donc nommer le dépôt ; les redirections de GitHub vers ces hôtes, qui ne le
+        // nomment pas, passent par `redirect_allowed`, et c'est la signature de
+        // `SHA256SUMS` qui authentifie le contenu.
         Some("objects.githubusercontent.com")
         | Some("release-assets.githubusercontent.com")
         | Some("github-releases.githubusercontent.com") => parsed.path().contains(&prefix),
@@ -43,6 +45,95 @@ pub fn url_installeur_autorisee(url: &str) -> bool {
 
 /// Nom de l'asset portant les empreintes SHA-256 de la release, publié par le workflow.
 pub const CHECKSUMS_ASSET: &str = "SHA256SUMS";
+
+/// Nom de l'asset portant la signature Ed25519 brute (64 octets) de [`CHECKSUMS_ASSET`].
+pub const CHECKSUMS_SIGNATURE_ASSET: &str = "SHA256SUMS.sig";
+
+/// Clé publique Ed25519 (32 octets, base64) de la clé de publication, fixée à la compilation.
+///
+/// `SHA256SUMS` est publié par la même release que l'installateur : il atteste un transfert
+/// intact, pas l'origine. La clé privée correspondante vit hors du dépôt (secret du
+/// workflow, `docs/RELEASES.md`) : quiconque prendrait la main sur le compte GitHub ou sur
+/// un jeton `contents: write` ne pourrait pas faire ouvrir un installateur substitué.
+pub const UPDATE_PUBLIC_KEY: Option<&str> = option_env!("CANDILOG_UPDATE_PUBLIC_KEY");
+
+/// Taille maximale acceptée pour `SHA256SUMS` : une ligne par asset.
+const MAX_CHECKSUMS_BYTES: usize = 64 * 1024;
+/// Taille maximale acceptée pour la signature (64 octets attendus).
+const MAX_SIGNATURE_BYTES: usize = 1024;
+
+/// Sauts de redirection suivis au plus.
+pub const MAX_REDIRECTS: usize = 3;
+
+/// Une redirection n'est suivie que vers les hôtes qui servent les releases GitHub, en
+/// HTTPS, et dans une chaîne courte.
+///
+/// L'URL de départ est vérifiée par [`url_installeur_autorisee`] ; sans ce contrôle, sa
+/// destination finale pouvait être n'importe quel hôte.
+#[must_use]
+pub fn redirect_allowed(url: &url::Url, previous_hops: usize) -> bool {
+    previous_hops < MAX_REDIRECTS
+        && url.scheme() == "https"
+        && matches!(
+            url.host_str(),
+            Some(
+                "github.com"
+                    | "api.github.com"
+                    | "objects.githubusercontent.com"
+                    | "release-assets.githubusercontent.com"
+                    | "github-releases.githubusercontent.com"
+            )
+        )
+}
+
+/// La clé de vérification compilée, ou un refus si cette version n'en porte pas.
+///
+/// # Errors
+/// `Validation` si aucune clé n'a été fournie à la compilation : rien ne permet alors
+/// d'authentifier un installateur, qui ne doit pas être ouvert.
+pub fn require_update_public_key(key: Option<&str>) -> AppResult<&str> {
+    key.map(str::trim)
+        .filter(|key| !key.is_empty())
+        .ok_or_else(|| {
+            AppError::Validation(
+                "Cette version de Candilog ne sait pas vérifier l'origine des mises à jour. \
+                 Téléchargez la nouvelle version depuis la page des versions."
+                    .into(),
+            )
+        })
+}
+
+/// Vérifie que `SHA256SUMS` a été signé par la clé de publication.
+///
+/// # Errors
+/// `Validation` si la clé est illisible ou si la signature ne correspond pas : le fichier
+/// d'empreintes, et donc l'installateur, ne viennent pas de la publication officielle.
+pub fn verify_checksums_signature(
+    checksums: &[u8],
+    signature: &[u8],
+    public_key_base64: &str,
+) -> AppResult<()> {
+    use base64::Engine;
+    let refused = || {
+        AppError::Validation(
+            "La signature de la mise à jour est invalide : l'installateur ne vient pas de la \
+             publication officielle de Candilog et n'a pas été ouvert."
+                .into(),
+        )
+    };
+    let public_key = base64::engine::general_purpose::STANDARD
+        .decode(public_key_base64.trim())
+        .map_err(|_| refused())?;
+    if public_key.len() != 32 {
+        return Err(refused());
+    }
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public_key)
+        .verify(checksums, signature)
+        .map_err(|_| {
+            tracing::error!("signature de SHA256SUMS invalide");
+            refused()
+        })
+}
 
 /// Empreinte hexadécimale SHA-256 d'un contenu.
 #[must_use]
@@ -196,7 +287,14 @@ pub fn client_github() -> AppResult<reqwest::Client> {
         .user_agent(format!("Candilog/{}", env!("CARGO_PKG_VERSION")))
         .connect_timeout(std::time::Duration::from_secs(8))
         .timeout(std::time::Duration::from_secs(60 * 5))
-        .redirect(reqwest::redirect::Policy::limited(3))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if redirect_allowed(attempt.url(), attempt.previous().len()) {
+                attempt.follow()
+            } else {
+                tracing::warn!(url = %attempt.url(), "redirection de mise à jour refusée");
+                attempt.error("redirection hors des hôtes de publication GitHub")
+            }
+        }))
         .build()
         .map_err(AppError::from)
 }
@@ -391,33 +489,77 @@ pub fn nom_de_fichier_sur(name: &str) -> String {
     }
 }
 
-/// Télécharge le fichier d'empreintes de la release et en extrait celle de l'asset visé.
+/// Télécharge le corps d'un asset de la release, sans dépasser `max_bytes`.
+async fn download_small_asset(
+    client: &reqwest::Client,
+    asset: &AssetInfo,
+    max_bytes: usize,
+) -> AppResult<Vec<u8>> {
+    assert_url_installeur_autorisee(&asset.url)?;
+    let response = client.get(&asset.url).send().await?.error_for_status()?;
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_bytes as u64)
+    {
+        return Err(oversized_asset(&asset.name));
+    }
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(oversized_asset(&asset.name));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+fn oversized_asset(name: &str) -> AppError {
+    AppError::Validation(format!(
+        "Le fichier {name} de la release est trop volumineux : l'installateur ne peut pas être vérifié."
+    ))
+}
+
+fn release_asset<'a>(assets: &'a [AssetInfo], name: &str) -> AppResult<&'a AssetInfo> {
+    assets.iter().find(|asset| asset.name == name).ok_or_else(|| {
+        AppError::Validation(format!(
+            "Cette release ne publie pas de fichier {name} : l'installateur ne peut pas être vérifié."
+        ))
+    })
+}
+
+/// Télécharge le fichier d'empreintes de la release, vérifie sa signature, puis en extrait
+/// l'empreinte de l'asset visé.
 ///
 /// # Errors
-/// Retourne `Validation` si la release ne publie pas d'empreinte pour ce fichier : sans
-/// elle, rien ne distingue le paquet officiel d'un paquet substitué, et l'installateur ne
-/// doit pas être lancé.
+/// Retourne `Validation` si la release ne publie pas d'empreinte signée pour ce fichier :
+/// sans elle, rien ne distingue le paquet officiel d'un paquet substitué, et l'installateur
+/// ne doit pas être lancé.
 async fn empreinte_de_la_release(
     client: &reqwest::Client,
     assets: &[AssetInfo],
     name_file: &str,
+    public_key: &str,
 ) -> AppResult<String> {
-    let sommes = assets
-        .iter()
-        .find(|asset| asset.name == CHECKSUMS_ASSET)
-        .ok_or_else(|| {
-            AppError::Validation(format!(
-                "Cette release ne publie pas de fichier {CHECKSUMS_ASSET} : l'installateur ne peut pas être vérifié."
-            ))
-        })?;
-    assert_url_installeur_autorisee(&sommes.url)?;
-    let corps = client
-        .get(&sommes.url)
-        .send()
-        .await?
-        .error_for_status()?
-        .text()
-        .await?;
+    let checksums = download_small_asset(
+        client,
+        release_asset(assets, CHECKSUMS_ASSET)?,
+        MAX_CHECKSUMS_BYTES,
+    )
+    .await?;
+    let signature = download_small_asset(
+        client,
+        release_asset(assets, CHECKSUMS_SIGNATURE_ASSET)?,
+        MAX_SIGNATURE_BYTES,
+    )
+    .await?;
+    verify_checksums_signature(&checksums, &signature, public_key)?;
+    let corps = String::from_utf8(checksums).map_err(|_| {
+        AppError::Validation(format!(
+            "Le fichier {CHECKSUMS_ASSET} de la release est illisible."
+        ))
+    })?;
     empreinte_attendue(&corps, name_file).ok_or_else(|| {
         AppError::Validation(format!(
             "Aucune empreinte publiée pour {name_file} : l'installateur ne peut pas être vérifié."
@@ -440,10 +582,11 @@ pub async fn download_installeur(
     name_file: &str,
     mut on_progress: impl FnMut(u8),
 ) -> AppResult<PathBuf> {
+    let public_key = require_update_public_key(UPDATE_PUBLIC_KEY)?;
     assert_url_installeur_autorisee(url)?;
     let name_file = nom_de_fichier_sur(name_file);
     assert_nom_installeur(&name_file)?;
-    let attendue = empreinte_de_la_release(client, assets, &name_file).await?;
+    let attendue = empreinte_de_la_release(client, assets, &name_file, public_key).await?;
 
     let response = client.get(url).send().await?.error_for_status()?;
     let total = response.content_length();
@@ -788,12 +931,15 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  candilog-ubunt
     /// jumeau `-latest`, pour les couples (`ubuntu`, `deb`), (`fedora`, `rpm`),
     /// (`windows`, `exe`) et (`macos`, `dmg`).
     fn assets_du_workflow(version: &str) -> Vec<AssetInfo> {
-        let mut assets = vec![AssetInfo {
-            name: CHECKSUMS_ASSET.to_owned(),
-            url: format!(
-                "https://github.com/{RELEASES_REPO}/releases/download/v{version}/SHA256SUMS"
-            ),
-        }];
+        let mut assets: Vec<AssetInfo> = [CHECKSUMS_ASSET, CHECKSUMS_SIGNATURE_ASSET]
+            .into_iter()
+            .map(|name| AssetInfo {
+                name: name.to_owned(),
+                url: format!(
+                    "https://github.com/{RELEASES_REPO}/releases/download/v{version}/{name}"
+                ),
+            })
+            .collect();
         for (slug, extension) in [
             ("ubuntu", "deb"),
             ("fedora", "rpm"),
@@ -839,6 +985,131 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  candilog-ubunt
             assets.iter().any(|asset| asset.name == CHECKSUMS_ASSET),
             "sans SHA256SUMS l'application refuse d'ouvrir l'installateur"
         );
+        assert!(
+            assets
+                .iter()
+                .any(|asset| asset.name == CHECKSUMS_SIGNATURE_ASSET),
+            "sans signature des empreintes l'application refuse d'ouvrir l'installateur"
+        );
+    }
+
+    /// Le workflow doit publier la signature sous le nom que l'application télécharge.
+    #[test]
+    fn le_workflow_signe_les_empreintes_sous_le_nom_attendu() {
+        let workflow = include_str!("../../../.github/workflows/release.yml");
+        assert!(
+            workflow.contains(&format!("-out {CHECKSUMS_SIGNATURE_ASSET}")),
+            "release.yml doit produire {CHECKSUMS_SIGNATURE_ASSET}"
+        );
+        assert!(
+            workflow.contains("CANDILOG_UPDATE_PUBLIC_KEY"),
+            "release.yml doit compiler la clé publique de vérification"
+        );
+    }
+
+    fn paire_de_test() -> (ring::signature::Ed25519KeyPair, String) {
+        use base64::Engine;
+        use ring::signature::KeyPair;
+        let aleas = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&aleas).unwrap();
+        let paire = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let publique =
+            base64::engine::general_purpose::STANDARD.encode(paire.public_key().as_ref());
+        (paire, publique)
+    }
+
+    /// `SHA256SUMS` vient de la même release que l'installateur : seule une signature par
+    /// une clé gardée hors de GitHub distingue la release officielle d'une release
+    /// remplacée par qui a pris la main sur le dépôt.
+    #[test]
+    fn des_empreintes_signees_par_la_cle_de_publication_sont_acceptees() {
+        let (paire, publique) = paire_de_test();
+        let sommes = b"abc  candilog-windows-1.2.3.exe\n";
+        let signature = paire.sign(sommes);
+        verify_checksums_signature(sommes, signature.as_ref(), &publique).unwrap();
+    }
+
+    #[test]
+    fn des_empreintes_modifiees_ou_signees_par_une_autre_cle_sont_refusees() {
+        let (paire, publique) = paire_de_test();
+        let (autre, _) = paire_de_test();
+        let sommes = b"abc  candilog-windows-1.2.3.exe\n";
+        let modifiees = b"def  candilog-windows-1.2.3.exe\n";
+        for (contenu, signature) in [
+            (&modifiees[..], paire.sign(sommes)),
+            (&sommes[..], autre.sign(sommes)),
+        ] {
+            assert!(matches!(
+                verify_checksums_signature(contenu, signature.as_ref(), &publique),
+                Err(AppError::Validation(_))
+            ));
+        }
+        assert!(matches!(
+            verify_checksums_signature(sommes, paire.sign(sommes).as_ref(), "pas-une-cle"),
+            Err(AppError::Validation(_))
+        ));
+    }
+
+    /// Vecteur produit par les commandes du workflow et de `docs/RELEASES.md`, avec une
+    /// clé jetable : `openssl pkey -pubout -outform DER | tail -c 32 | base64` pour la clé
+    /// publique, `openssl pkeyutl -sign -rawin` pour la signature. Si le format change d'un
+    /// côté, ce test casse avant une release que l'application refuserait.
+    #[test]
+    fn une_signature_produite_par_openssl_est_acceptee() {
+        use base64::Engine;
+        let publique = "J9wtWj5hwi0nlqGtV24N85qC1mR+J0ON6AXyUZkvpxw=";
+        let signature = base64::engine::general_purpose::STANDARD
+            .decode(
+                "yhViSUwL/AuKheESKRaDSYp4Rx9HmDsaEXixWrxeNYBcW1kyfEbiFV1ijQwqlrPVfrJn9mWQXOsHtxDzFwkFCg==",
+            )
+            .expect("vecteur base64");
+        let sommes = b"abc  candilog-windows-latest.exe\n";
+        verify_checksums_signature(sommes, &signature, publique).expect("signature openssl");
+        assert!(verify_checksums_signature(
+            b"abd  candilog-windows-latest.exe\n",
+            &signature,
+            publique
+        )
+        .is_err());
+    }
+
+    /// Une version compilée sans clé de vérification ne peut rien authentifier : elle
+    /// renvoie vers la page des versions au lieu d'ouvrir un installateur.
+    #[test]
+    fn sans_cle_de_verification_aucun_installateur_n_est_ouvert() {
+        assert!(matches!(
+            require_update_public_key(None),
+            Err(AppError::Validation(_))
+        ));
+        assert!(matches!(
+            require_update_public_key(Some("  ")),
+            Err(AppError::Validation(_))
+        ));
+        assert_eq!(require_update_public_key(Some("cle")).unwrap(), "cle");
+    }
+
+    /// Une redirection ne sort jamais des hôtes de GitHub, ni du HTTPS, ni d'une chaîne
+    /// courte : l'URL de départ était vérifiée, pas sa destination finale.
+    #[test]
+    fn une_redirection_hors_des_hotes_de_github_est_refusee() {
+        let accepte = |url: &str, sauts| redirect_allowed(&url::Url::parse(url).unwrap(), sauts);
+        assert!(accepte(
+            "https://release-assets.githubusercontent.com/github-production-release-asset/1/x",
+            1
+        ));
+        assert!(accepte(
+            "https://objects.githubusercontent.com/github-production-release-asset-2e65be/1/x",
+            1
+        ));
+        assert!(!accepte("https://evil.example/candilog.exe", 1));
+        assert!(!accepte(
+            "http://release-assets.githubusercontent.com/github-production-release-asset/1/x",
+            1
+        ));
+        assert!(!accepte(
+            "https://release-assets.githubusercontent.com/github-production-release-asset/1/x",
+            MAX_REDIRECTS
+        ));
     }
 
     /// Le site pointe sur les noms `-latest` : ils doivent rester reconnus, sinon une

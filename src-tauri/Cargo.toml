@@ -1,6 +1,6 @@
 [package]
 name = "candilog"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 rust-version = "1.91"
 description = "Candilog — suivi de candidatures, entretiens et relances avec assistance IA locale"
@@ -40,10 +40,13 @@ sysinfo = { version = "0.38.4", default-features = false, features = ["system"] 
 # Les commandes Tauri restent asynchrones en enveloppant les appels de service dans
 # `tauri::async_runtime::spawn_blocking`.
 # `functions` : la recherche expose `search_key` à SQLite pour normaliser accents et
-# casse des deux côtés de la comparaison (docs/DATA.md).
-rusqlite = { version = "0.32", features = ["bundled", "backup", "functions"] }
+# casse des deux côtés de la comparaison (docs/DATA.md). `fallible_uint` rétablit les
+# conversions `u64`/`usize` ↔ `INTEGER` que la 0.32 offrait sans option : une valeur hors
+# bornes est une erreur de conversion, jamais une troncature. La 0.43 embarque un SQLite
+# corrigé de RUSTSEC-2026-0459 (`libsqlite3-sys` 0.40).
+rusqlite = { version = "0.43", features = ["bundled", "backup", "functions", "fallible_uint"] }
 r2d2 = "0.8"
-r2d2_sqlite = "0.25"
+r2d2_sqlite = "0.38"
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
