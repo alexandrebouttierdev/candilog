@@ -289,8 +289,13 @@ Les sauvegardes doivent utiliser l'API backup SQLite. Le fichier produit est res
 `600` avant d'être rempli : il porte les mêmes données que la base. Une restauration ne
 travaille jamais directement sur la base active : elle copie d'abord la sauvegarde dans un
 fichier candidat unique, y applique les migrations, contrôle l'intégrité SQLite et les clés
-étrangères, puis compare chaque table et index requis au schéma canonique courant. Un simple
-`PRAGMA user_version` correct et des tables homonymes ne suffisent donc pas.
+étrangères, puis compare chaque table, index, déclencheur et vue requis au schéma canonique
+courant. Un simple `PRAGMA user_version` correct et des tables homonymes ne suffisent donc
+pas. Une table ou un index en trop est toléré ; un **déclencheur ou une vue** absent du
+schéma canonique, ou redéfini, fait refuser la sauvegarde : ils exécuteraient leur SQL à
+chaque écriture de l'application. Chaque connexion désactive en outre `trusted_schema` :
+les objets d'une base restaurée ne peuvent appeler que des fonctions déclarées sans effet
+de bord.
 
 La base active n'est remplacée qu'après cette validation complète. Une copie de secours au
 nom unique est conservée jusqu'au contrôle post-restauration ; elle est supprimée après un

@@ -31,16 +31,19 @@ Sont dans le périmètre, entre autres :
 
 - exécution de code ou accès à des fichiers depuis une donnée non fiable — texte d'offre,
   PDF importé, réponse d'un fournisseur IA, nom d'asset d'une release ;
-- contournement de la vérification d'empreinte de la mise à jour in-app, ou téléchargement
-  depuis une origine non autorisée ;
-- fuite de la clé API du fournisseur IA hors du trousseau système ;
+- contournement de la vérification d'empreinte ou de la signature de `SHA256SUMS` lors de
+  la mise à jour in-app, ou téléchargement depuis une origine non autorisée ;
+- fuite de la clé API du fournisseur IA hors du trousseau système, ou envoi de cette clé à
+  une autre adresse que celle à laquelle elle a été confiée ;
+- sauvegarde restaurée ou dossier de synchronisation qui fait exécuter du SQL, lire ou
+  écrire ailleurs que prévu (déclencheur, vue, lien symbolique) ;
 - lecture ou écriture hors du dossier de données et des emplacements choisis par
   l'utilisateur ;
 - corruption ou perte de la base dans un usage normal.
 
 Sont **hors** périmètre :
 
-- l'absence de signature de code Windows et macOS, connue et documentée dans le
+- l'absence de signature de code Windows, connue et documentée dans le
   [`README`](./README.md) ;
 - ce qu'un fournisseur IA distant fait des données que l'utilisateur a explicitement choisi
   de lui envoyer ;

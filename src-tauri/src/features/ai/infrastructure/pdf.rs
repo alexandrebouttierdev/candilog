@@ -3,10 +3,22 @@
 use crate::core::errors::{AppError, AppResult};
 use crate::core::files::validate_selected_source;
 use crate::features::ai::domain::{MAX_VISION_PAGES, VISION_RENDER_DPI};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 const MAX_PDF_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Délais accordés aux outils Poppler. Un CV se lit en une fraction de seconde ; un PDF
+/// piégé (boucle de références, image démesurée) peut au contraire occuper l'outil sans
+/// fin et retenir indéfiniment un fil du pool bloquant.
+const PDFINFO_TIMEOUT: Duration = Duration::from_secs(10);
+const PDFTOTEXT_TIMEOUT: Duration = Duration::from_secs(30);
+const PDFTOPPM_TIMEOUT: Duration = Duration::from_secs(60);
+/// Sortie standard retenue au plus : le texte d'un CV de 10 Mo tient très largement.
+const MAX_TOOL_OUTPUT: u64 = 16 * 1024 * 1024;
 
 /// Image d'une page PDF prête pour un appel Vision (octets JPEG bruts).
 #[derive(Debug, Clone)]
@@ -144,29 +156,49 @@ fn render_pages(path: &Path) -> AppResult<Vec<PdfPageImage>> {
     // On demande une page de plus que la limite : si elle apparaît, le document est trop long
     // et on refuse explicitement (pas de troncature silencieuse).
     let probe_last = MAX_VISION_PAGES.saturating_add(1);
-    let sortie = Command::new("pdftoppm")
-        .args([
-            "-jpeg",
-            "-r",
-            &VISION_RENDER_DPI.to_string(),
-            "-jpegopt",
-            "quality=85",
-            "-f",
-            "1",
-            "-l",
-            &probe_last.to_string(),
-        ])
-        .arg(&path)
-        .arg(&prefix)
-        .output()
-        .map_err(|error| {
+    let sortie = run_bounded(
+        Command::new("pdftoppm")
+            .args([
+                "-jpeg",
+                "-r",
+                &VISION_RENDER_DPI.to_string(),
+                "-jpegopt",
+                "quality=85",
+                "-f",
+                "1",
+                "-l",
+                &probe_last.to_string(),
+            ])
+            .arg(&path)
+            .arg(&prefix),
+        PDFTOPPM_TIMEOUT,
+        MAX_TOOL_OUTPUT,
+    )
+    .map_err(|failure| match failure {
+        ToolFailure::Unavailable(error) => {
             tracing::warn!(%error, "pdftoppm indisponible pour le rendu Vision");
             AppError::Validation(
                 "La conversion du PDF en images est indisponible sur cet ordinateur \
                  (outil Poppler manquant). Utilisez l'analyse Texte, ou installez Poppler."
                     .into(),
             )
-        })?;
+        }
+        ToolFailure::TimedOut => {
+            tracing::warn!("pdftoppm arrêté : délai de rendu dépassé");
+            AppError::Validation(
+                "La conversion du PDF en images prend trop de temps et a été arrêtée. \
+                 Exportez le CV à nouveau, ou utilisez l'analyse Texte."
+                    .into(),
+            )
+        }
+        ToolFailure::OutputTooLarge => {
+            tracing::warn!("pdftoppm arrêté : sortie démesurée");
+            AppError::Validation(
+                "La conversion du PDF en images a échoué. Réessayez, ou utilisez l'analyse Texte."
+                    .into(),
+            )
+        }
+    })?;
     if !sortie.status.success() {
         let stderr = String::from_utf8_lossy(&sortie.stderr);
         tracing::warn!(%stderr, "pdftoppm a échoué");
@@ -223,7 +255,13 @@ fn render_pages(path: &Path) -> AppResult<Vec<PdfPageImage>> {
 }
 
 fn compter_pages_pdf(path: &Path) -> Option<usize> {
-    let sortie = Command::new("pdfinfo").arg(path).output().ok()?;
+    let sortie = run_bounded(
+        Command::new("pdfinfo").arg(path),
+        PDFINFO_TIMEOUT,
+        MAX_TOOL_OUTPUT,
+    )
+    .map_err(|failure| tracing::warn!(?failure, "pdfinfo n'a pas abouti"))
+    .ok()?;
     if !sortie.status.success() {
         return None;
     }
@@ -247,12 +285,21 @@ fn compter_pages_pdf(path: &Path) -> Option<usize> {
 /// même texte, recopié tel quel, sans découpe ni reformulation. `None` si Poppler est
 /// absent ou échoue : l'appelant retombe alors sur l'extracteur de flux.
 fn extraire_ordre_mise_en_page(path: &Path) -> Option<String> {
-    let sortie = Command::new("pdftotext")
-        .args(["-layout", "-enc", "UTF-8", "-eol", "unix", "-nopgbrk"])
-        .arg(path)
-        .arg("-")
-        .output()
-        .ok()?;
+    let sortie = run_bounded(
+        Command::new("pdftotext")
+            .args(["-layout", "-enc", "UTF-8", "-eol", "unix", "-nopgbrk"])
+            .arg(path)
+            .arg("-"),
+        PDFTOTEXT_TIMEOUT,
+        MAX_TOOL_OUTPUT,
+    )
+    .map_err(|failure| {
+        tracing::warn!(
+            ?failure,
+            "pdftotext n'a pas abouti, repli sur l'extracteur de flux"
+        );
+    })
+    .ok()?;
     if !sortie.status.success() {
         tracing::warn!("pdftotext -layout a échoué, repli sur l'extracteur de flux");
         return None;
@@ -262,6 +309,105 @@ fn extraire_ordre_mise_en_page(path: &Path) -> Option<String> {
         return None;
     }
     Some(texte)
+}
+
+/// Pourquoi un outil externe n'a pas rendu de résultat exploitable.
+#[derive(Debug)]
+enum ToolFailure {
+    /// L'outil n'a pas pu être lancé (absent du `PATH`, droits) ou suivi.
+    Unavailable(std::io::Error),
+    /// Le délai est écoulé : l'outil a été arrêté.
+    TimedOut,
+    /// La sortie dépasse la taille retenue : elle n'est pas gardée en mémoire.
+    OutputTooLarge,
+}
+
+/// Lance `command` et attend sa fin **au plus** `timeout`, en ne retenant pas plus de
+/// `max_output` octets par flux. Passé le délai, le processus est tué et attendu : aucun
+/// outil ne survit à l'appel qui l'a lancé.
+fn run_bounded(
+    command: &mut Command,
+    timeout: Duration,
+    max_output: u64,
+) -> Result<Output, ToolFailure> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(ToolFailure::Unavailable)?;
+    // Les deux flux sont vidés en parallèle : un outil bavard sur stderr bloquerait sinon
+    // sur un tube plein, et l'attente durerait jusqu'au délai.
+    let stdout = child
+        .stdout
+        .take()
+        .map(|pipe| read_capped(pipe, max_output));
+    let stderr = child
+        .stderr
+        .take()
+        .map(|pipe| read_capped(pipe, max_output));
+    let deadline = Instant::now() + timeout;
+    let waited = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if Instant::now() >= deadline => break Err(ToolFailure::TimedOut),
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(error) => break Err(ToolFailure::Unavailable(error)),
+        }
+    };
+    if waited.is_err() {
+        if let Err(error) = child.kill() {
+            tracing::warn!(%error, "arrêt de l'outil externe impossible");
+        }
+        if let Err(error) = child.wait() {
+            tracing::warn!(%error, "attente de l'outil externe arrêté impossible");
+        }
+    }
+    // Le processus est terminé : ses tubes sont fermés et les lecteurs finissent.
+    let stdout = join_reader(stdout);
+    let stderr = join_reader(stderr);
+    let status = waited?;
+    let (stdout, stdout_overflow) = stdout?;
+    let (stderr, stderr_overflow) = stderr?;
+    if stdout_overflow || stderr_overflow {
+        return Err(ToolFailure::OutputTooLarge);
+    }
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+type CappedRead = std::io::Result<(Vec<u8>, bool)>;
+
+/// Lit au plus `max` octets du flux, puis jette le reste pour ne pas bloquer l'outil.
+/// Le booléen signale un dépassement.
+fn read_capped(mut pipe: impl Read + Send + 'static, max: u64) -> JoinHandle<CappedRead> {
+    std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        (&mut pipe)
+            .take(max.saturating_add(1))
+            .read_to_end(&mut buffer)?;
+        let overflow = u64::try_from(buffer.len()).map_or(true, |length| length > max);
+        if overflow {
+            buffer.clear();
+            std::io::copy(&mut pipe, &mut std::io::sink())?;
+        }
+        Ok((buffer, overflow))
+    })
+}
+
+fn join_reader(reader: Option<JoinHandle<CappedRead>>) -> Result<(Vec<u8>, bool), ToolFailure> {
+    let Some(reader) = reader else {
+        return Ok((Vec::new(), false));
+    };
+    reader
+        .join()
+        .map_err(|_| {
+            ToolFailure::Unavailable(std::io::Error::other("lecteur de sortie interrompu"))
+        })?
+        .map_err(ToolFailure::Unavailable)
 }
 
 fn nettoyer(raw: &str) -> String {
@@ -293,6 +439,60 @@ mod tests {
     #[test]
     fn nettoyage_compacte_les_espaces() {
         assert_eq!(nettoyer("Rust   Tauri\n\n\nReact"), "Rust Tauri\n\nReact");
+    }
+
+    /// Un PDF piégé peut faire tourner Poppler indéfiniment : passé le délai, l'outil est
+    /// arrêté et l'appel rend la main au lieu de bloquer un fil du pool.
+    #[cfg(unix)]
+    #[test]
+    fn un_outil_qui_ne_rend_pas_la_main_est_arrete() {
+        let debut = std::time::Instant::now();
+        let resultat = run_bounded(
+            Command::new("sleep").arg("30"),
+            std::time::Duration::from_millis(200),
+            1024,
+        );
+        assert!(matches!(resultat, Err(ToolFailure::TimedOut)));
+        assert!(
+            debut.elapsed() < std::time::Duration::from_secs(10),
+            "l'outil doit être arrêté, pas attendu"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn la_sortie_d_un_outil_rapide_est_lue_en_entier() {
+        let sortie = run_bounded(
+            Command::new("sh").args(["-c", "printf texte; printf alerte >&2"]),
+            std::time::Duration::from_secs(10),
+            1024,
+        )
+        .expect("outil rapide");
+        assert!(sortie.status.success());
+        assert_eq!(sortie.stdout, b"texte");
+        assert_eq!(sortie.stderr, b"alerte");
+    }
+
+    /// Une sortie démesurée n'est pas retenue en mémoire : elle est refusée.
+    #[cfg(unix)]
+    #[test]
+    fn une_sortie_demesuree_est_refusee() {
+        let resultat = run_bounded(
+            Command::new("head").args(["-c", "100000", "/dev/zero"]),
+            std::time::Duration::from_secs(10),
+            1024,
+        );
+        assert!(matches!(resultat, Err(ToolFailure::OutputTooLarge)));
+    }
+
+    #[test]
+    fn un_outil_absent_est_signale_comme_indisponible() {
+        let resultat = run_bounded(
+            &mut Command::new("candilog-outil-qui-n-existe-pas"),
+            std::time::Duration::from_secs(1),
+            1024,
+        );
+        assert!(matches!(resultat, Err(ToolFailure::Unavailable(_))));
     }
 
     /// Deux colonnes fictives. Le flux peint la colonne droite d'abord ; la mise en

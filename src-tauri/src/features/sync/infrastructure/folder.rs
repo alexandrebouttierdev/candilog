@@ -33,6 +33,23 @@ fn io_error(error: &std::io::Error, context: &str) -> RemoteError {
 
 /// Un nom d'objet ne peut désigner qu'un fichier **sous** l'espace : segments simples,
 /// jamais `..`, jamais de fichier caché.
+fn symlink_refused() -> RemoteError {
+    tracing::warn!("lien symbolique dans l'espace de synchronisation, accès refusé");
+    RemoteError::Provider(
+        "lien symbolique dans le dossier de synchronisation : accès refusé".into(),
+    )
+}
+
+/// Refuse un élément existant qui est un lien symbolique ; un élément absent est accepté.
+fn reject_symlink(path: &Path) -> Result<(), RemoteError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(symlink_refused()),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_error(&error, "contrôle d'un chemin")),
+    }
+}
+
 fn valid_segment(segment: &str) -> bool {
     !segment.is_empty()
         && !segment.starts_with('.')
@@ -56,6 +73,7 @@ impl FolderStore {
         let root = chosen.join(SPACE_DIR);
         std::fs::create_dir_all(&root).map_err(|error| io_error(&error, "création de l'espace"))?;
         let store = Self { root };
+        store.ensure_space()?;
         store.probe()?;
         Ok(store)
     }
@@ -106,12 +124,41 @@ impl FolderStore {
         Ok(path)
     }
 
-    fn list_blocking(&self, prefix: &str) -> Result<Vec<RemoteObject>, RemoteError> {
-        if !self.root.is_dir() {
-            return Err(RemoteError::Unavailable(
-                "dossier de synchronisation introuvable".into(),
-            ));
+    /// Chemin de l'objet `name`, après avoir vérifié qu'aucun élément existant entre l'espace
+    /// et l'objet — l'espace compris — n'est un lien symbolique.
+    ///
+    /// Le dossier est partagé avec un outil tiers, parfois avec d'autres personnes : un lien
+    /// déposé dans l'espace ferait sinon écrire, lire ou supprimer Candilog ailleurs, avec
+    /// ses droits. Le contrôle précède l'accès de quelques instructions ; il ferme le cas
+    /// d'un lien déjà présent, pas celui d'un lien posé exactement entre les deux.
+    fn checked_path(&self, name: &str) -> Result<PathBuf, RemoteError> {
+        let path = self.path_for(name)?;
+        self.ensure_space()?;
+        let mut current = self.root.clone();
+        for segment in name.split('/') {
+            current.push(segment);
+            reject_symlink(&current)?;
         }
+        Ok(path)
+    }
+
+    /// L'espace existe et n'est pas un lien symbolique.
+    fn ensure_space(&self) -> Result<(), RemoteError> {
+        match std::fs::symlink_metadata(&self.root) {
+            Ok(metadata) if metadata.file_type().is_symlink() => Err(symlink_refused()),
+            Ok(metadata) if metadata.is_dir() => Ok(()),
+            Ok(_) => Err(RemoteError::Unavailable(
+                "dossier de synchronisation introuvable".into(),
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(
+                RemoteError::Unavailable("dossier de synchronisation introuvable".into()),
+            ),
+            Err(error) => Err(io_error(&error, "contrôle de l'espace")),
+        }
+    }
+
+    fn list_blocking(&self, prefix: &str) -> Result<Vec<RemoteObject>, RemoteError> {
+        self.ensure_space()?;
         let mut objects = Vec::new();
         let mut stack = vec![(self.root.clone(), String::new(), 0_usize)];
         while let Some((directory, relative, depth)) = stack.pop() {
@@ -149,7 +196,7 @@ impl FolderStore {
     }
 
     fn put_blocking(&self, name: &str, bytes: &[u8]) -> Result<PutOutcome, RemoteError> {
-        let path = self.path_for(name)?;
+        let path = self.checked_path(name)?;
         if path.exists() {
             return Ok(PutOutcome::AlreadyExists);
         }
@@ -197,14 +244,11 @@ impl RemoteStore for FolderStore {
     }
 
     async fn get(&self, name: &str) -> Result<Option<Vec<u8>>, RemoteError> {
-        let path = self.path_for(name)?;
-        let root = self.root.clone();
+        self.path_for(name)?;
+        let store = self.clone();
+        let name = name.to_owned();
         tokio::task::spawn_blocking(move || {
-            if !root.is_dir() {
-                return Err(RemoteError::Unavailable(
-                    "dossier de synchronisation introuvable".into(),
-                ));
-            }
+            let path = store.checked_path(&name)?;
             match std::fs::read(&path) {
                 Ok(bytes) => Ok(Some(bytes)),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -225,11 +269,16 @@ impl RemoteStore for FolderStore {
     }
 
     async fn delete(&self, name: &str) -> Result<(), RemoteError> {
-        let path = self.path_for(name)?;
-        tokio::task::spawn_blocking(move || match std::fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(io_error(&error, "suppression d'un objet")),
+        self.path_for(name)?;
+        let store = self.clone();
+        let name = name.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let path = store.checked_path(&name)?;
+            match std::fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(io_error(&error, "suppression d'un objet")),
+            }
         })
         .await
         .map_err(|_| RemoteError::Provider("suppression interrompue".into()))?
@@ -312,5 +361,61 @@ mod tests {
     #[test]
     fn un_dossier_inexistant_est_refuse() {
         assert!(FolderStore::open(Path::new("/chemin/qui/n/existe/pas")).is_err());
+    }
+
+    /// Le dossier est partagé avec un outil tiers, parfois avec d'autres personnes : un lien
+    /// symbolique déposé dans l'espace ne doit pas faire écrire, lire ou supprimer Candilog
+    /// ailleurs que sous l'espace.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn un_dossier_lien_symbolique_dans_l_espace_est_refuse() {
+        let directory = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("000000000001.batch"), b"hors espace").unwrap();
+        let store = FolderStore::open(directory.path()).unwrap();
+        let changes = directory.path().join(SPACE_DIR).join("changes");
+        std::fs::create_dir_all(&changes).unwrap();
+        std::os::unix::fs::symlink(outside.path(), changes.join("detour")).unwrap();
+
+        let name = "changes/detour/000000000002.batch";
+        assert!(store.put_new(name, b"abc").await.is_err());
+        assert!(!outside.path().join("000000000002.batch").exists());
+        assert!(store
+            .get("changes/detour/000000000001.batch")
+            .await
+            .is_err());
+        assert!(store
+            .delete("changes/detour/000000000001.batch")
+            .await
+            .is_err());
+        assert!(outside.path().join("000000000001.batch").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn un_objet_lien_symbolique_n_est_pas_lu() {
+        let directory = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret");
+        std::fs::write(&secret, b"hors espace").unwrap();
+        let store = FolderStore::open(directory.path()).unwrap();
+        std::os::unix::fs::symlink(&secret, directory.path().join(SPACE_DIR).join("space.json"))
+            .unwrap();
+        assert!(store.get("space.json").await.is_err());
+    }
+
+    /// L'espace lui-même remplacé par un lien : il n'est plus le dossier choisi.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn un_espace_remplace_par_un_lien_symbolique_est_refuse() {
+        let directory = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let store = FolderStore::open(directory.path()).unwrap();
+        let space = directory.path().join(SPACE_DIR);
+        std::fs::remove_dir(&space).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &space).unwrap();
+        assert!(store.put_new("space.json", b"abc").await.is_err());
+        assert!(!outside.path().join("space.json").exists());
+        assert!(store.list("").await.is_err());
     }
 }

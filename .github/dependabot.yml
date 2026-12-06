@@ -1,0 +1,49 @@
+# Montées de dépendances proposées chaque semaine, en pull request vers `dev`.
+# Une PR Dependabot passe par `quality.yml` comme toute autre : `cargo deny`, lint, tests.
+# Pour qu'un avis de sécurité ouvre une PR dès sa publication, activer aussi « Dependabot
+# security updates » dans les réglages du dépôt (Code security). Revue des exceptions :
+# docs/RELEASES.md, « Revue des dépendances natives ».
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /src-tauri
+    target-branch: dev
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      cargo-patch:
+        update-types: [patch]
+    ignore:
+      # La 0.39 exige Rust 1.95 ; la CI épingle 1.91 (`rust-version`, src-tauri/Cargo.toml).
+      - dependency-name: sysinfo
+        versions: [">=0.39"]
+
+  - package-ecosystem: npm
+    directory: /
+    target-branch: dev
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      frontend-patch:
+        update-types: [patch]
+
+  - package-ecosystem: npm
+    directory: /website
+    target-branch: dev
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    groups:
+      website-patch:
+        update-types: [patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    target-branch: dev
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]

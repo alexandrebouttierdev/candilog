@@ -4,6 +4,7 @@ use super::*;
 mod test_base_historique_est_refusee_avant_toute_ecriture;
 mod test_base_version_zero_non_vide_est_refusee;
 mod test_connexion_du_pool_active_les_cles_etrangeres;
+mod test_connexion_du_pool_ne_fait_pas_confiance_au_schema;
 mod test_controle_de_volume;
 mod test_le_schema_cree_les_index_utiles;
 mod test_le_schema_cree_toutes_les_tables;
